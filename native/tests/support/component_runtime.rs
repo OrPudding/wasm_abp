@@ -53,10 +53,7 @@ fn rendered_elements_release_transferred_resources() {
                     .data_mut()
                     .table
                     .iter_mut()
-                    .filter(|entry| {
-                        let value = &entry.1;
-                        value.is::<crate::ab_host::RealElement>()
-                    })
+                    .filter(|value| value.is::<crate::ab_host::RealElement>())
                     .count(),
                 0,
                 "render and child must consume transferred element handles"

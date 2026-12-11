@@ -113,6 +113,7 @@ world psys-world-v4 {
   import astrobox:psys-host-v4/canopusconnect;
   import astrobox:psys-host-v4/mass;
   import astrobox:psys-host-v4/websocket;
+  import astrobox:psys-host-v4/socket;
 
   export astrobox:psys-plugin-v4/lifecycle;
   export astrobox:psys-plugin-v4/event;

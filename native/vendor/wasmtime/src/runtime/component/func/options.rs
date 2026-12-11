@@ -8,7 +8,7 @@ use crate::component::{Instance, ResourceType, RuntimeInstance};
 use crate::prelude::*;
 use crate::runtime::vm::VMFuncRef;
 use crate::runtime::vm::component::{
-    ComponentInstance, CurrentScope, HandleCounter, HandleTable, ResourceTables,
+    ComponentInstance, HandleCounter, HandleTable, ResourceTables,
 };
 use crate::store::{StoreId, StoreOpaque};
 use alloc::sync::Arc;
@@ -336,7 +336,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
 #[doc(hidden)]
 pub struct LiftContext<'a> {
     store_id: StoreId,
-    current_scope: Option<CurrentScope>,
+    current_scope_id: Option<u32>,
     /// Like lowering, lifting always has options configured.
     options: OptionsIndex,
 
@@ -372,7 +372,7 @@ impl<'a> LiftContext<'a> {
     ) -> Result<LiftContext<'a>> {
         let store_id = store.id();
         let hostcall_fuel = store.hostcall_fuel();
-        let current_scope = store.current_scope()?;
+        let current_scope_id = store.current_scope_id()?;
         // From `&mut StoreOpaque` provided the goal here is to project out
         // three different disjoint fields owned by the store: memory,
         // `CallContexts`, and `HandleTable`. There's no native API for that
@@ -387,7 +387,7 @@ impl<'a> LiftContext<'a> {
 
         Ok(LiftContext {
             store_id,
-            current_scope,
+            current_scope_id,
             memory,
             options,
             types: component.types(),
@@ -512,7 +512,7 @@ impl<'a> LiftContext<'a> {
                 handle_counter: self.handle_counter,
                 task_state: self.task_state,
                 guest: Some(self.instance.as_mut().instance_states()),
-                current_scope: self.current_scope,
+                current_scope_id: self.current_scope_id,
             },
             self.host_resource_data,
         )
@@ -541,7 +541,12 @@ impl<'a> LiftContext<'a> {
     /// Same as [`Self::consume_fuel`], but safely multiplies `len` and `size`
     /// together before calling that.
     pub fn consume_fuel_array(&mut self, len: usize, size: usize) -> Result<()> {
-        match len.checked_mul(size) {
+        // Here `size` is often based on Rust types, and Rust types can
+        // sometimes be smaller than the WIT-based equivalent. For example
+        // `enum foo { a }` is 1-byte in WIT but 0-bytes in Rust. To be sure
+        // that fuel is consumed for work performed be sure that `size` is at
+        // least 1.
+        match len.checked_mul(size.max(1)) {
             Some(bytes) => self.consume_fuel(bytes),
             None => bail!(HostcallFuelExhausted),
         }

@@ -22,9 +22,9 @@ Copyright (c) 2025 Searchstars
 
 ## Wasmtime
 
-Wasmtime 采用 Apache-2.0 WITH LLVM-exception 许可证，本仓库对其 Component 调用行为进行了兼容性修改
+Wasmtime 采用 Apache-2.0 WITH LLVM-exception 许可证，本仓库使用 Wasmtime 48 LTS，并保留旧插件同步等待兼容扩展
 
-许可证原文保留在 `native/vendor/wasmtime/LICENSE`，修改内容见 `native/patches/wasmtime-50-legacy-sync.patch`
+许可证原文保留在 `licenses/Wasmtime.txt`，修改内容见 `native/patches/wasmtime-48-legacy-sync.patch`
 
 来源 [bytecodealliance/wasmtime](https://github.com/bytecodealliance/wasmtime)
 

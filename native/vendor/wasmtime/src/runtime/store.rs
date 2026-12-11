@@ -79,6 +79,7 @@
 use crate::error::OutOfMemory;
 #[cfg(feature = "async")]
 use crate::fiber;
+use crate::hash_map::HashMap;
 use crate::module::{RegisterBreakpointState, RegisteredModuleId};
 use crate::prelude::*;
 #[cfg(feature = "stack-switching")]
@@ -86,9 +87,9 @@ use crate::runtime::vm::VMContRef;
 use crate::runtime::vm::mpk::ProtectionKey;
 use crate::runtime::vm::{
     self, ExportMemory, GcStore, Imports, InstanceAllocationRequest, InstanceAllocator,
-    InstanceHandle, Interpreter, InterpreterRef, ModuleRuntimeInfo, OnDemandInstanceAllocator,
-    SendSyncPtr, SignalHandler, StoreBox, Unwind, VMContext, VMFuncRef, VMGcRef, VMStore,
-    VMStoreContext,
+    InstanceHandle, Interpreter, InterpreterRef, ModuleRuntimeInfo, NopHasher,
+    OnDemandInstanceAllocator, SendSyncPtr, SignalHandler, StoreBox, Unwind, VMContext, VMFuncRef,
+    VMGcRef, VMStore, VMStoreContext,
 };
 use crate::trampoline::VMHostGlobalContext;
 #[cfg(feature = "debug")]
@@ -242,7 +243,7 @@ pub struct StoreInner<T: 'static> {
     call_hook: Option<CallHookInner<T>>,
     #[cfg(target_has_atomic = "64")]
     epoch_deadline_behavior:
-        Option<Box<dyn FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync>>,
+        Option<Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>>,
 
     /// The user's `T` data.
     ///
@@ -369,7 +370,7 @@ impl StoreResourceLimiter<'_> {
 
 enum CallHookInner<T: 'static> {
     #[cfg(feature = "call-hook")]
-    Sync(Box<dyn FnMut(StoreHookState<'_, T>, CallHook) -> Result<()> + Send + Sync>),
+    Sync(Box<dyn FnMut(StoreContextMut<'_, T>, CallHook) -> Result<()> + Send + Sync>),
     #[cfg(all(feature = "async", feature = "call-hook"))]
     Async(Box<dyn CallHookHandler<T> + Send + Sync>),
     #[expect(
@@ -478,6 +479,27 @@ pub struct StoreOpaque {
     gc_store: Option<GcStore>,
     #[cfg(feature = "gc")]
     gc_data: gc::StoreGcData,
+
+    /// A store-local cache of engine-level subtype checks.
+    ///
+    /// Dynamic subtype checks (e.g. for `ref.cast` instructions) consult the
+    /// engine's type registry, which is protected by a read-write lock.
+    /// Testing locally shows that parallel readers take a significant
+    /// performance hit when using this lock (as measured with `wasmtime
+    /// serve`). Thus this cache is intended to serve as a fast path where the
+    /// lock need not be hit at all.
+    ///
+    /// Note that the size of this cache is currently bounded to a fixed size.
+    /// Once this cache is full then all future consultations which aren't in
+    /// the cache go upstream to the engine itself (slow). In the future
+    /// this'll either be removed entirely (see #13484) or will have some sort
+    /// of LRU-like behavior.
+    ///
+    /// FIXME(#13484) this field is a temporary workaround for a "true
+    /// solution" where supertypes are stored inline in a compiled-code-visible
+    /// location which means that a libcall isn't needed at all (nor
+    /// synchronization) to determine subtype/supertype relationships.
+    subtype_check_cache: HashMap<u64, bool, NopHasher>,
 
     // Numbers of resources instantiated in this store, and their limits
     instance_count: usize,
@@ -735,6 +757,7 @@ impl<T> Store<T> {
             gc_store: None,
             #[cfg(feature = "gc")]
             gc_data: Default::default(),
+            subtype_check_cache: Default::default(),
             modules: ModuleRegistry::default(),
             func_refs: FuncRefs::default(),
             host_globals: TryPrimaryMap::new(),
@@ -965,7 +988,7 @@ impl<T> Store<T> {
     #[cfg(feature = "call-hook")]
     pub fn call_hook(
         &mut self,
-        hook: impl FnMut(StoreHookState<'_, T>, CallHook) -> Result<()> + Send + Sync + 'static,
+        hook: impl FnMut(StoreContextMut<'_, T>, CallHook) -> Result<()> + Send + Sync + 'static,
     ) {
         self.inner.call_hook = Some(CallHookInner::Sync(Box::new(hook)));
     }
@@ -1146,7 +1169,7 @@ impl<T> Store<T> {
     #[cfg(target_has_atomic = "64")]
     pub fn epoch_deadline_callback(
         &mut self,
-        callback: impl FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync + 'static,
+        callback: impl FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync + 'static,
     ) {
         self.inner.epoch_deadline_callback(Box::new(callback));
     }
@@ -1432,18 +1455,16 @@ impl<T> StoreInner<T> {
     fn invoke_call_hook(&mut self, call_hook: &mut CallHookInner<T>, s: CallHook) -> Result<()> {
         match call_hook {
             #[cfg(feature = "call-hook")]
-            CallHookInner::Sync(hook) => {
-                hook(StoreHookState::new((&mut *self).as_context_mut()), s)
-            }
+            CallHookInner::Sync(hook) => hook((&mut *self).as_context_mut(), s),
 
             #[cfg(all(feature = "async", feature = "call-hook"))]
             CallHookInner::Async(handler) => {
                 if !self.can_block() {
                     bail!("couldn't grab async_cx for call hook")
                 }
-                return (&mut *self).as_context_mut().with_blocking(|store, cx| {
-                    cx.block_on(handler.handle_call_event(StoreHookState::new(store), s))
-                })?;
+                return (&mut *self)
+                    .as_context_mut()
+                    .with_blocking(|store, cx| cx.block_on(handler.handle_call_event(store, s)))?;
             }
 
             CallHookInner::ForceTypeParameterToBeUsed { uninhabited, .. } => {
@@ -1518,6 +1539,34 @@ fn set_fuel(
 
 #[doc(hidden)]
 impl StoreOpaque {
+    /// Is type `sub` a subtype of `sup`?
+    ///
+    /// Equivalent to `self.engine().signatures().is_subtype(sub, sup)` but
+    /// caches results store-locally to avoid contention on the engine's type
+    /// registry lock. See the documentation of the `subtype_check_cache` field
+    /// for details.
+    pub(crate) fn is_subtype_cached(
+        &mut self,
+        sub: wasmtime_environ::VMSharedTypeIndex,
+        sup: wasmtime_environ::VMSharedTypeIndex,
+    ) -> bool {
+        const MAX_SIZE: usize = 1 << 16; // 64k entries
+
+        let key = (u64::from(sub.as_u32()) << 32) | u64::from(sup.as_u32());
+        let engine_answer = || self.engine.signatures().is_subtype(sub, sup);
+        if self.subtype_check_cache.len() < MAX_SIZE {
+            *self
+                .subtype_check_cache
+                .entry(key)
+                .or_insert_with(engine_answer)
+        } else {
+            self.subtype_check_cache
+                .get(&key)
+                .copied()
+                .unwrap_or_else(engine_answer)
+        }
+    }
+
     pub fn id(&self) -> StoreId {
         self.store_data.id()
     }
@@ -1641,16 +1690,6 @@ impl StoreOpaque {
     #[inline]
     pub fn instance(&self, id: InstanceId) -> &vm::Instance {
         self.instances[id].handle.get()
-    }
-
-    /// Accessor from `InstanceId` to `&vm::Instance`, if `id` is actually an
-    /// instance within this store.
-    ///
-    /// Unlike `instance`, this does not assume `id` has already been validated,
-    /// and so suits ids from an untrusted source.
-    #[inline]
-    pub fn try_instance(&self, id: InstanceId) -> Option<&vm::Instance> {
-        Some(self.instances.get(id)?.handle.get())
     }
 
     /// Accessor from `InstanceId` to `Pin<&mut vm::Instance>`.
@@ -2151,17 +2190,6 @@ at https://bytecodealliance.org/security.
         let mut continuation = Box::new(VMContRef::empty());
         let stack_size = self.engine.config().async_stack_size;
         let stack = crate::vm::VMContinuationStack::new(stack_size)?;
-        #[cfg(asan)]
-        {
-            let asan_range = stack
-                .asan_range()
-                .expect("supported continuation stacks have a usable range");
-            continuation.common_stack_information.asan_stack_bottom = Some(vm::VmPtr::from(
-                NonNull::new(asan_range.start as *mut u8)
-                    .expect("a continuation stack's ASan range must have a non-null bottom"),
-            ));
-            continuation.common_stack_information.asan_stack_size = asan_range.len();
-        }
         continuation.stack = stack;
         let ptr = continuation.deref_mut() as *mut VMContRef;
         self.continuations.push(continuation);
@@ -2259,7 +2287,7 @@ at https://bytecodealliance.org/security.
         // return into it.
         let current_epoch = self.engine().current_epoch();
         let epoch_deadline = self.vm_store_context.epoch_deadline.get_mut();
-        *epoch_deadline = current_epoch.saturating_add(delta).min(u64::MAX - 1);
+        *epoch_deadline = current_epoch + delta;
     }
 
     pub(crate) fn get_epoch_deadline(&mut self) -> u64 {
@@ -2386,7 +2414,7 @@ unsafe impl<T> VMStore for StoreInner<T> {
         // multiple times.
         let mut behavior = self.epoch_deadline_behavior.take();
         let update = match &mut behavior {
-            Some(callback) => callback(StoreHookState::new((&mut *self).as_context_mut())),
+            Some(callback) => callback((&mut *self).as_context_mut()),
             None => Ok(UpdateDeadline::Interrupt),
         };
 
@@ -2420,7 +2448,7 @@ impl<T> StoreInner<T> {
     #[cfg(target_has_atomic = "64")]
     fn epoch_deadline_callback(
         &mut self,
-        callback: Box<dyn FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync>,
+        callback: Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>,
     ) {
         self.epoch_deadline_behavior = Some(callback);
     }

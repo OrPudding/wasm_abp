@@ -344,7 +344,7 @@ pub fn diagnostics() -> serde_json::Value {
     }
     serde_json::json!({
         "cache": COMPILED.get_or_init(Default::default).diagnostics(),
-        "version": "50.0.1", "engineInitialized": GLOBAL_ENGINE.get().is_some(),
+        "version": "48.0.11", "engineInitialized": GLOBAL_ENGINE.get().is_some(),
         "modules": module_count, "instances": entries.len(),
         "moduleSourceBytes": module_source_bytes,
         "exportedMemoryBytes": memory_bytes,

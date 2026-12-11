@@ -56,6 +56,9 @@ hooks:
   user_defines:
     wasm_abp:
       native_library: /absolute/path/to/library
+      # Optional target-specific overrides take precedence
+      native_library_aarch64-linux-android: /path/to/android/libwasm_abp.so
+      native_library_aarch64-apple-darwin: /path/to/macos/libwasm_abp.dylib
 ```
 
 运行包内检查与测试时，同样在本仓库的 `pubspec.yaml` 中配置本地库

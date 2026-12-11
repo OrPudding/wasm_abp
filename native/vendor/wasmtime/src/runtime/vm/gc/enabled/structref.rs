@@ -41,7 +41,7 @@ impl VMGcRef {
         }
 
         match gc_heap.header(&self) {
-            Ok(header) => header.matches_kind(VMGcKind::StructRef),
+            Ok(header) => header.kind().matches(VMGcKind::StructRef),
             Err(_) => false,
         }
     }

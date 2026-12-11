@@ -2,10 +2,10 @@ use crate::prelude::*;
 use crate::runtime::component::{HostResourceData, Instance};
 use crate::runtime::vm;
 use crate::runtime::vm::component::{
-    CallContext, ComponentInstance, HandleCounter, HandleTable, OwnedComponentInstance, Scope,
+    CallContext, ComponentInstance, HandleCounter, HandleTable, OwnedComponentInstance,
 };
 use crate::store::{StoreData, StoreId, StoreOpaque};
-use crate::{AsContext, AsContextMut, Engine, Store, StoreContextMut, bail_bug};
+use crate::{AsContext, AsContextMut, Engine, Store, StoreContextMut};
 use core::pin::Pin;
 use wasmtime_environ::component::RuntimeComponentInstanceIndex;
 use wasmtime_environ::prelude::TryPrimaryMap;
@@ -39,8 +39,16 @@ pub struct ComponentStoreData {
     /// are managed.
     instances: TryPrimaryMap<ComponentInstanceId, Option<OwnedComponentInstance>>,
 
-    /// Whether an instance belonging to this store has trapped.
+    /// Whether an component instance belonging to this store has trapped. This
+    /// can be used to determine if the `Store` is poisoned.
+    ///
+    /// This is only set if a trap occurs while `has_components` is also set.
+    /// Pure core Wasm instances are required to continue running after traps
+    /// so `Store`s with only core modules are never considered poisoned.
     trapped: bool,
+
+    /// Whether a component instance has ever been created in this store.
+    has_components: bool,
 
     /// Total number of component instances in this store, used to track
     /// resources in the instance allocator.
@@ -96,6 +104,7 @@ impl ComponentStoreData {
         ComponentStoreData {
             instances: Default::default(),
             trapped: false,
+            has_components: false,
             num_component_instances: 0,
             component_host_table: Default::default(),
             handle_counter: HandleCounter::new(DEFAULT_MAX_COMPONENT_HANDLES),
@@ -103,7 +112,9 @@ impl ComponentStoreData {
             task_state: if engine.tunables().concurrency_support {
                 #[cfg(feature = "component-model-async")]
                 {
-                    ComponentTaskState::Concurrent(Default::default())
+                    let mut state = ConcurrentState::default();
+                    state.legacy_sync_suspension = engine.config().legacy_component_sync_suspension;
+                    ComponentTaskState::Concurrent(state)
                 }
                 #[cfg(not(feature = "component-model-async"))]
                 {
@@ -134,8 +145,6 @@ impl ComponentStoreData {
         // be called from with in the context of a `tls::set` closure.
         #[cfg(feature = "component-model-async")]
         if store.0.component_data().task_state.is_concurrent() {
-            store.0.clean_up_task_groups();
-
             ComponentStoreData::drop_fibers_and_futures(store.0);
         }
         #[cfg(not(feature = "component-model-async"))]
@@ -295,6 +304,7 @@ impl StoreData {
         let expected = data.get().id();
         let ret = self.components.instances.push(Some(data))?;
         assert_eq!(expected, ret);
+        self.components.has_components = true;
         Ok(ret)
     }
 
@@ -323,20 +333,16 @@ impl StoreData {
 }
 
 impl StoreOpaque {
+    #[inline]
     pub(crate) fn trapped(&self) -> bool {
         self.store_data().components.trapped
     }
 
     pub(crate) fn set_trapped(&mut self) {
-        self.store_data_mut().components.trapped = true;
-        self.clean_up_task_groups();
-    }
-
-    /// Determine whether an instance may be entered from the host.
-    ///
-    /// We return `false` here only `self` has been poisoned due to a trap.
-    pub(crate) fn may_enter(&mut self) -> bool {
-        !self.trapped()
+        let component_data = &mut self.store_data_mut().components;
+        if component_data.has_components {
+            component_data.trapped = true;
+        }
     }
 
     pub(crate) fn component_data(&self) -> &ComponentStoreData {
@@ -446,7 +452,7 @@ impl StoreOpaque {
         vm::component::ResourceTables<'_>,
         &mut crate::component::HostResourceData,
     )> {
-        let current_scope = self.current_scope()?;
+        let current_scope_id = self.current_scope_id()?;
 
         let store_id = self.id();
         let data = self.component_data_mut();
@@ -466,7 +472,7 @@ impl StoreOpaque {
                 handle_counter: &mut data.handle_counter,
                 task_state: &mut data.task_state,
                 guest,
-                current_scope,
+                current_scope_id,
             },
             &mut data.host_resource_data,
         ))
@@ -645,32 +651,11 @@ pub struct ComponentTasksNotConcurrent {
 }
 
 impl ComponentTaskState {
-    pub fn call_context(&mut self, id: Scope) -> Result<&mut CallContext> {
+    pub fn call_context(&mut self, id: u32) -> Result<&mut CallContext> {
         match self {
-            ComponentTaskState::NotConcurrent(state) => match id {
-                Scope::Id(id) => Ok(&mut state.scopes[id as usize]),
-                Scope::HostId(_) => bail_bug!("non-concurrent scope cannot be a host ID"),
-            },
+            ComponentTaskState::NotConcurrent(state) => Ok(&mut state.scopes[id as usize]),
             #[cfg(feature = "component-model-async")]
             ComponentTaskState::Concurrent(state) => state.call_context(id),
-        }
-    }
-
-    pub(crate) fn materialize_current_scope(&mut self) -> Result<Scope> {
-        match self {
-            ComponentTaskState::NotConcurrent(_) => {
-                bail_bug!("a non-concurrent scope cannot be deferred")
-            }
-            #[cfg(feature = "component-model-async")]
-            ComponentTaskState::Concurrent(state) => state.materialize_current_scope(),
-        }
-    }
-
-    pub(crate) fn deferred_host_call_context(&mut self) -> Option<&mut CallContext> {
-        match self {
-            ComponentTaskState::NotConcurrent(_) => None,
-            #[cfg(feature = "component-model-async")]
-            ComponentTaskState::Concurrent(state) => state.deferred_host_call_context(),
         }
     }
 

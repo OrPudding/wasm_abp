@@ -315,11 +315,11 @@ fn close_releases_compiled_code_before_returning() {
 }
 
 #[test]
-fn guest_sync_wait_requires_the_patch_and_can_be_cancelled() {
+fn guest_sync_wait_can_be_cancelled() {
     use wasm_abp::component::{poll_component_events, submit_component_call};
     for bytes in [
         include_bytes!("fixtures/legacy_sync_wait.wasm").as_slice(),
-        include_bytes!("fixtures/nested_sync_wait.wasm").as_slice(),
+        include_bytes!("fixtures/sibling_sync_wait.wasm").as_slice(),
     ] {
         let mut config = wasmtime::Config::new();
         config
@@ -345,7 +345,13 @@ fn guest_sync_wait_requires_the_patch_and_can_be_cancelled() {
                 .and_then(|result| result)
                 .unwrap_err()
         });
-        assert!(format!("{error:#}").contains("cannot block a synchronous task before returning"));
+        assert!(
+            matches!(
+                error.downcast_ref::<wasmtime::Trap>(),
+                Some(wasmtime::Trap::CannotBlockSyncTask)
+            ),
+            "{error:#}"
+        );
 
         let component = compile_component_for_api(bytes, 3).unwrap();
         let instance = instantiate_component(component, &[]).unwrap();
@@ -421,4 +427,27 @@ fn concurrent_plugins_keep_host_replies_and_failures_isolated() {
         assert!(drop_component_instance(instance));
     }
     assert!(drop_component(component));
+}
+
+#[test]
+fn legacy_wait_mode_does_not_allow_ancestor_component_reentry() {
+    use wasm_abp::component::{poll_component_events, submit_component_call};
+    let component =
+        compile_component_for_api(include_bytes!("fixtures/nested_sync_wait.wasm"), 3).unwrap();
+    let instance = instantiate_component(component, &[]).unwrap();
+    submit_component_call(instance, r#"{"id":1,"name":"on-load","args":[]}"#).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let result = loop {
+        let result = poll_component_events(instance).unwrap();
+        if result != "[]" || std::time::Instant::now() >= deadline {
+            break result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(drop_component_instance(instance));
+    assert!(drop_component(component));
+    assert!(
+        result.contains("cannot enter component instance"),
+        "{result}"
+    );
 }

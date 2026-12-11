@@ -202,10 +202,7 @@ impl CodeMemory {
                 ".text" => {
                     text = range;
 
-                    if section_header
-                        .sh_flags(endian)
-                        .contains(obj::SH_WASMTIME_NOT_EXECUTED)
-                    {
+                    if section_header.sh_flags(endian) & obj::SH_WASMTIME_NOT_EXECUTED != 0 {
                         needs_executable = false;
                     }
                 }

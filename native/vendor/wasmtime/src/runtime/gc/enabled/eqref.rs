@@ -167,8 +167,9 @@ impl EqRef {
             gc_ref.is_i31()
                 || store
                     .unwrap_gc_store()
-                    .kind(&gc_ref)
+                    .header(&gc_ref)
                     .unwrap()
+                    .kind()
                     .matches(VMGcKind::EqRef)
         );
         Rooted::new(store, gc_ref)
@@ -199,27 +200,22 @@ impl EqRef {
         }
 
         let header = store.require_gc_store()?.header(gc_ref)?;
-        let kind = match header.kind() {
-            Some(kind) => kind,
-            None => bail_bug!("invalid `VMGcKind`"),
-        };
         let ty = match header.ty() {
             Some(ty) => ty,
             None => bail_bug!("ty should be present"),
         };
 
-        if kind.matches(VMGcKind::StructRef) {
-            return match StructType::from_shared_type_index(store.engine(), ty) {
-                Some(ty) => Ok(HeapType::ConcreteStruct(ty)),
-                None => bail_bug!("invalid struct type index"),
-            };
+        if header.kind().matches(VMGcKind::StructRef) {
+            return Ok(HeapType::ConcreteStruct(
+                StructType::from_shared_type_index(store.engine(), ty),
+            ));
         }
 
-        if kind.matches(VMGcKind::ArrayRef) {
-            return match ArrayType::from_shared_type_index(store.engine(), ty) {
-                Some(ty) => Ok(HeapType::ConcreteArray(ty)),
-                None => bail_bug!("invalid array type index"),
-            };
+        if header.kind().matches(VMGcKind::ArrayRef) {
+            return Ok(HeapType::ConcreteArray(ArrayType::from_shared_type_index(
+                store.engine(),
+                ty,
+            )));
         }
 
         bail_bug!("no other kinds of `eqref`s")
@@ -373,6 +369,9 @@ impl EqRef {
     ///
     /// Return an error if this reference has been unrooted.
     ///
+    /// Also returns an error if this reference is an `OwnedRooted`; use
+    /// [`OwnedRooted::to_rooted`] to get a `Rooted` reference first.
+    ///
     /// # Panics
     ///
     /// Panics if this reference is associated with a different store.
@@ -382,7 +381,7 @@ impl EqRef {
 
     pub(crate) fn _as_struct(&self, store: &StoreOpaque) -> Result<Option<Rooted<StructRef>>> {
         if self._is_struct(store)? {
-            Ok(Some(Rooted::from_gc_root_index(self.inner)))
+            Ok(Some(Rooted::try_alias_lifo_root_for_downcast(self.inner)?))
         } else {
             Ok(None)
         }
@@ -394,6 +393,9 @@ impl EqRef {
     /// # Errors
     ///
     /// Return an error if this reference has been unrooted.
+    ///
+    /// Also returns an error if this reference is an `OwnedRooted`; use
+    /// [`OwnedRooted::to_rooted`] to get a `Rooted` reference first.
     ///
     /// # Panics
     ///
@@ -441,6 +443,9 @@ impl EqRef {
     ///
     /// Return an error if this reference has been unrooted.
     ///
+    /// Also returns an error if this reference is an `OwnedRooted`; use
+    /// [`OwnedRooted::to_rooted`] to get a `Rooted` reference first.
+    ///
     /// # Panics
     ///
     /// Panics if this reference is associated with a different store.
@@ -450,7 +455,7 @@ impl EqRef {
 
     pub(crate) fn _as_array(&self, store: &StoreOpaque) -> Result<Option<Rooted<ArrayRef>>> {
         if self._is_array(store)? {
-            Ok(Some(Rooted::from_gc_root_index(self.inner)))
+            Ok(Some(Rooted::try_alias_lifo_root_for_downcast(self.inner)?))
         } else {
             Ok(None)
         }
@@ -462,6 +467,9 @@ impl EqRef {
     /// # Errors
     ///
     /// Return an error if this reference has been unrooted.
+    ///
+    /// Also returns an error if this reference is an `OwnedRooted`; use
+    /// [`OwnedRooted::to_rooted`] to get a `Rooted` reference first.
     ///
     /// # Panics
     ///

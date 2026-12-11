@@ -1,8 +1,7 @@
 //! Implementation of calling Rust-defined functions from components.
 
-use crate::component::concurrent::EnteredHostTask;
 #[cfg(feature = "component-model-async")]
-use crate::component::concurrent::{self, Accessor, HostTask, Status, table::TableId};
+use crate::component::concurrent::{self, Accessor, Status};
 use crate::component::func::{LiftContext, LowerContext};
 use crate::component::matching::InstanceType;
 use crate::component::storage::{slice_to_storage, slice_to_storage_mut};
@@ -60,65 +59,10 @@ impl core::fmt::Debug for HostFunc {
     }
 }
 
-#[cfg(feature = "component-model-async")]
-type HostFuture<R> = Pin<Box<dyn Future<Output = Result<R>> + Send>>;
-
-/// Only the future impl references `poll_and_block`/`first_poll`, so
-/// non-concurrent host functions don't instantiate them.
-trait HostOutput<R> {
-    fn finish_sync(self, store: &mut dyn VMStore, host_task: EnteredHostTask) -> Result<R>;
-
+enum HostResult<T> {
+    Done(Result<T>),
     #[cfg(feature = "component-model-async")]
-    fn finish_async<T: 'static>(
-        self,
-        store: StoreContextMut<'_, T>,
-        instance: Instance,
-        host_task: EnteredHostTask,
-        lower: impl FnOnce(StoreContextMut<T>, Option<R>, bool, Option<TableId<HostTask>>) -> Result<()>
-        + Send
-        + 'static,
-    ) -> Result<u32>;
-}
-
-impl<R> HostOutput<R> for Result<R> {
-    fn finish_sync(self, _store: &mut dyn VMStore, _host_task: EnteredHostTask) -> Result<R> {
-        self
-    }
-
-    #[cfg(feature = "component-model-async")]
-    fn finish_async<T: 'static>(
-        self,
-        store: StoreContextMut<'_, T>,
-        _instance: Instance,
-        _host_task: EnteredHostTask,
-        lower: impl FnOnce(StoreContextMut<T>, Option<R>, bool, Option<TableId<HostTask>>) -> Result<()>
-        + Send
-        + 'static,
-    ) -> Result<u32> {
-        let result = self?;
-        let task = store.0.current_materialized_host_task()?;
-        lower(store, Some(result), true, task)?;
-        Ok(Status::Returned.pack(None))
-    }
-}
-
-#[cfg(feature = "component-model-async")]
-impl<R: Send + Sync + 'static> HostOutput<R> for HostFuture<R> {
-    fn finish_sync(self, store: &mut dyn VMStore, host_task: EnteredHostTask) -> Result<R> {
-        concurrent::poll_and_block(store, host_task, self)
-    }
-
-    fn finish_async<T: 'static>(
-        self,
-        store: StoreContextMut<'_, T>,
-        instance: Instance,
-        host_task: EnteredHostTask,
-        lower: impl FnOnce(StoreContextMut<T>, Option<R>, bool, Option<TableId<HostTask>>) -> Result<()>
-        + Send
-        + 'static,
-    ) -> Result<u32> {
-        instance.first_poll(store, host_task, self, lower)
-    }
+    Future(Pin<Box<dyn Future<Output = Result<T>> + Send>>),
 }
 
 impl HostFunc {
@@ -152,7 +96,12 @@ impl HostFunc {
         P: ComponentNamedList + Lift + 'static,
         R: ComponentNamedList + Lower + 'static,
     {
-        Self::new(Asyncness::No, StaticHostFn::<_, false>::new(func))
+        Self::new(
+            Asyncness::No,
+            StaticHostFn::<_, false>::new(move |store, params| {
+                HostResult::Done(func(store, params))
+            }),
+        )
     }
 
     /// Equivalent for `Linker::func_wrap_async`
@@ -169,10 +118,12 @@ impl HostFunc {
     {
         Self::new(
             Asyncness::Yes,
-            StaticHostFn::<_, false>::new(move |store: StoreContextMut<'_, T>, params| {
-                store
-                    .block_on(|store| Pin::from(func(store, params)))
-                    .and_then(|r| r)
+            StaticHostFn::<_, false>::new(move |store, params| {
+                HostResult::Done(
+                    store
+                        .block_on(|store| Pin::from(func(store, params)))
+                        .and_then(|r| r),
+                )
             }),
         )
     }
@@ -192,9 +143,11 @@ impl HostFunc {
         let func = Arc::new(func);
         Self::new(
             Asyncness::Yes,
-            StaticHostFn::<_, true>::new(move |store: StoreContextMut<'_, T>, params| {
+            StaticHostFn::<_, true>::new(move |store, params| {
                 let func = func.clone();
-                Box::pin(store.wrap_call(move |accessor| func(accessor, params))) as HostFuture<R>
+                HostResult::Future(Box::pin(
+                    store.wrap_call(move |accessor| func(accessor, params)),
+                ))
             }),
         )
     }
@@ -213,7 +166,8 @@ impl HostFunc {
             DynamicHostFn::<_, false>::new(
                 move |store, ty, mut params_and_results, result_start| {
                     let (params, results) = params_and_results.split_at_mut(result_start);
-                    func(store, ty, params, results).map(move |()| params_and_results)
+                    let result = func(store, ty, params, results).map(move |()| params_and_results);
+                    HostResult::Done(result)
                 },
             ),
         )
@@ -244,7 +198,8 @@ impl HostFunc {
                             cx.block_on(Pin::from(func(store, ty, params, results)))
                         })
                         .and_then(|r| r);
-                    result.map(move |()| params_and_results)
+                    let result = result.map(move |()| params_and_results);
+                    HostResult::Done(result)
                 },
             ),
         )
@@ -271,13 +226,13 @@ impl HostFunc {
             DynamicHostFn::<_, true>::new(
                 move |store, ty, mut params_and_results, result_start| {
                     let func = func.clone();
-                    Box::pin(store.wrap_call(move |accessor| {
+                    HostResult::Future(Box::pin(store.wrap_call(move |accessor| {
                         Box::pin(async move {
                             let (params, results) = params_and_results.split_at_mut(result_start);
                             func(accessor, ty, params, results).await?;
                             Ok(params_and_results)
                         })
-                    })) as HostFuture<Vec<Val>>
+                    })))
                 },
             ),
         )
@@ -328,14 +283,16 @@ where
     T: 'static,
     R: Send + Sync + 'static,
 {
-    type Output: HostOutput<R>;
+    /// Whether or not this is `async` function from the perspective of the
+    /// component model.
+    const ASYNC: bool;
 
     /// Performs a type-check to ensure that this host function can be imported
     /// with the provided signature that a component is using.
     fn typecheck(ty: TypeFuncIndex, types: &InstanceType<'_>) -> Result<()>;
 
     /// Execute this host function.
-    fn run(&self, store: StoreContextMut<'_, T>, params: P) -> Self::Output;
+    fn run(&self, store: StoreContextMut<'_, T>, params: P) -> HostResult<R>;
 
     /// Performs the lifting operation to convert arguments from the canonical
     /// ABI in wasm memory/arguments into their Rust representation.
@@ -406,6 +363,13 @@ where
         let vminstance = instance.id().get(store.0);
         let async_ = vminstance.component().env_component().options[options].async_;
 
+        // If this is a synchronous-lower of a host-async function, then the
+        // guest is blocking. Test, in the context of the guest task, if that's
+        // allowed.
+        if !async_ && Self::ASYNC {
+            store.0.check_blocking()?;
+        }
+
         if async_ {
             #[cfg(feature = "component-model-async")]
             {
@@ -441,9 +405,13 @@ where
         let mut lift = LiftContext::new(store.0.store_opaque_mut(), options, instance)?;
         let (params, rest) = self.load_params(&mut lift, ty, MAX_FLAT_PARAMS, storage)?;
 
-        let ret = self
-            .run(store.as_context_mut(), params)
-            .finish_sync(store.0, entered_host_task)?;
+        let ret = match self.run(store.as_context_mut(), params) {
+            HostResult::Done(result) => result?,
+            #[cfg(feature = "component-model-async")]
+            HostResult::Future(future) => {
+                concurrent::poll_and_block(store.0, entered_host_task, future)?
+            }
+        };
 
         let mut lower = LowerContext::new(store, options, instance);
         let fty = &lower.types[ty];
@@ -462,12 +430,7 @@ where
             )?)
         };
         lower.validate_scope_exit()?;
-        // Check if running the future created an actual host task in the store.
-        let materialized_host_task = lower.store.0.current_materialized_host_task()?;
-        lower
-            .store
-            .0
-            .host_task_delete(entered_host_task, materialized_host_task)?;
+        lower.store.0.host_task_delete(entered_host_task)?;
         Self::lower_result(&mut lower, ty, ret, dst)
     }
 
@@ -514,30 +477,39 @@ where
             0
         };
 
-        let rc = self.run(store.as_context_mut(), params).finish_async(
-            store.as_context_mut(),
-            instance,
-            entered_host_task,
-            move |store, ret, immediate, materialized_host_task| {
+        let host_result = self.run(store.as_context_mut(), params);
+
+        let rc = match host_result {
+            HostResult::Done(result) => {
+                let result = result?;
                 let mut lower = LowerContext::new(store, options, instance);
                 lower.validate_scope_exit()?;
-                if immediate {
-                    lower
-                        .store
-                        .0
-                        .host_task_delete(entered_host_task, materialized_host_task)?;
-                }
-                // FIXME(WebAssembly/component-model#678) the currently
-                // running thread for this exit lower is wrong. This happens
-                // to pick whatever's in the store at the time of a
-                // non-immediate exit which is not correct. There's no real
-                // right answer here, hence the upstream issue.
-                if let Some(result) = ret {
-                    Self::lower_result(&mut lower, ty, result, Destination::Memory(retptr))?;
-                }
-                Ok(())
-            },
-        )?;
+                lower.store.0.host_task_delete(entered_host_task)?;
+                Self::lower_result(&mut lower, ty, result, Destination::Memory(retptr))?;
+                Status::Returned.pack(None)
+            }
+            HostResult::Future(future) => instance.first_poll(
+                store.as_context_mut(),
+                entered_host_task,
+                future,
+                move |store, ret, immediate| {
+                    let mut lower = LowerContext::new(store, options, instance);
+                    lower.validate_scope_exit()?;
+                    if immediate {
+                        lower.store.0.host_task_delete(entered_host_task)?;
+                    }
+                    // FIXME(WebAssembly/component-model#678) the currently
+                    // running thread for this exit lower is wrong. This happens
+                    // to pick whatever's in the store at the time of a
+                    // non-immediate exit which is not correct. There's no real
+                    // right answer here, hence the upstream issue.
+                    if let Some(result) = ret {
+                        Self::lower_result(&mut lower, ty, result, Destination::Memory(retptr))?;
+                    }
+                    Ok(())
+                },
+            )?,
+        };
 
         storage[0].write(ValRaw::u32(rc));
 
@@ -623,27 +595,25 @@ fn typecheck_async(host_async: bool, wit_async: bool) -> Result<()> {
 struct StaticHostFn<F, const ASYNC: bool>(F);
 
 impl<F, const ASYNC: bool> StaticHostFn<F, ASYNC> {
-    fn new<T, P, R, O>(func: F) -> Self
+    fn new<T, P, R>(func: F) -> Self
     where
         T: 'static,
         P: ComponentNamedList + Lift + 'static,
         R: ComponentNamedList + Lower + 'static,
-        F: Fn(StoreContextMut<'_, T>, P) -> O,
-        O: HostOutput<R>,
+        F: Fn(StoreContextMut<'_, T>, P) -> HostResult<R>,
     {
         Self(func)
     }
 }
 
-impl<T, F, P, R, O, const ASYNC: bool> HostFn<T, P, R> for StaticHostFn<F, ASYNC>
+impl<T, F, P, R, const ASYNC: bool> HostFn<T, P, R> for StaticHostFn<F, ASYNC>
 where
     T: 'static,
-    F: Fn(StoreContextMut<'_, T>, P) -> O,
-    O: HostOutput<R>,
+    F: Fn(StoreContextMut<'_, T>, P) -> HostResult<R>,
     P: ComponentNamedList + Lift + 'static,
     R: ComponentNamedList + Lower + 'static,
 {
-    type Output = O;
+    const ASYNC: bool = ASYNC;
 
     fn typecheck(ty: TypeFuncIndex, types: &InstanceType<'_>) -> Result<()> {
         let ty = &types.types[ty];
@@ -655,7 +625,7 @@ where
         Ok(())
     }
 
-    fn run(&self, store: StoreContextMut<'_, T>, params: P) -> O {
+    fn run(&self, store: StoreContextMut<'_, T>, params: P) -> HostResult<R> {
         (self.0)(store, params)
     }
 
@@ -706,24 +676,22 @@ where
 struct DynamicHostFn<F, const ASYNC: bool>(F);
 
 impl<F, const ASYNC: bool> DynamicHostFn<F, ASYNC> {
-    fn new<T, O>(func: F) -> Self
+    fn new<T>(func: F) -> Self
     where
         T: 'static,
-        F: Fn(StoreContextMut<'_, T>, ComponentFunc, Vec<Val>, usize) -> O,
-        O: HostOutput<Vec<Val>>,
+        F: Fn(StoreContextMut<'_, T>, ComponentFunc, Vec<Val>, usize) -> HostResult<Vec<Val>>,
     {
         Self(func)
     }
 }
 
-impl<T, F, O, const ASYNC: bool> HostFn<T, (ComponentFunc, Vec<Val>), Vec<Val>>
+impl<T, F, const ASYNC: bool> HostFn<T, (ComponentFunc, Vec<Val>), Vec<Val>>
     for DynamicHostFn<F, ASYNC>
 where
     T: 'static,
-    F: Fn(StoreContextMut<'_, T>, ComponentFunc, Vec<Val>, usize) -> O,
-    O: HostOutput<Vec<Val>>,
+    F: Fn(StoreContextMut<'_, T>, ComponentFunc, Vec<Val>, usize) -> HostResult<Vec<Val>>,
 {
-    type Output = O;
+    const ASYNC: bool = ASYNC;
 
     /// This function performs dynamic type checks on its parameters and
     /// results and subsequently does not need to perform up-front type
@@ -733,7 +701,11 @@ where
         typecheck_async(ASYNC, ty.async_)
     }
 
-    fn run(&self, store: StoreContextMut<'_, T>, (ty, mut params): (ComponentFunc, Vec<Val>)) -> O {
+    fn run(
+        &self,
+        store: StoreContextMut<'_, T>,
+        (ty, mut params): (ComponentFunc, Vec<Val>),
+    ) -> HostResult<Vec<Val>> {
         let offset = params.len();
         for _ in 0..ty.results().len() {
             params.push(Val::Bool(false));

@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import zipfile
 
+from check_android_syscalls import check_openat2
+
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "native/Cargo.toml"
 
@@ -108,6 +110,8 @@ def main():
         run("strip", "-x", str(output))
     elif suffix == ".so" and strip:
         run(strip, "--strip-unneeded", str(output))
+    if target == "aarch64-linux-android":
+        check_openat2(output, binaries / "llvm-objdump")
     if "android" in target:
         headers = subprocess.check_output(
             [str(binaries / "llvm-readelf"), "--program-headers", "--wide", str(output)],

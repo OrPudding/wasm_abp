@@ -8,12 +8,12 @@ use crate::vm::{self, VMArrayRef, VMGcHeader};
 use crate::{AnyRef, FieldType};
 use crate::{
     ArrayType, AsContext, AsContextMut, EqRef, GcHeapOutOfMemory, GcRefImpl, GcRootIndex, HeapType,
-    OwnedRooted, RefType, Rooted, Val, ValRaw, ValType, WasmTy, bail_bug,
+    OwnedRooted, RefType, Rooted, Val, ValRaw, ValType, WasmTy,
     prelude::*,
     store::{AutoAssertNoGc, StoreContextMut, StoreOpaque},
 };
 use core::mem::{self, MaybeUninit};
-use wasmtime_environ::{GcArrayLayout, VMGcKind, VMSharedTypeIndex};
+use wasmtime_environ::{GcArrayLayout, GcLayout, VMGcKind, VMSharedTypeIndex};
 
 /// An allocator for a particular Wasm GC array type.
 ///
@@ -769,10 +769,7 @@ impl ArrayRef {
     pub(crate) fn _ty(&self, store: &StoreOpaque) -> Result<ArrayType> {
         assert!(self.comes_from_same_store(store));
         let index = self.type_index(store)?;
-        match ArrayType::from_shared_type_index(store.engine(), index) {
-            Some(ty) => Ok(ty),
-            None => bail_bug!("invalid array type index"),
-        }
+        Ok(ArrayType::from_shared_type_index(store.engine(), index))
     }
 
     /// Does this `arrayref` match the given type?
@@ -826,7 +823,7 @@ impl ArrayRef {
         let gc_ref = self.inner.try_gc_ref(store)?;
         debug_assert!({
             let header = store.require_gc_store()?.header(gc_ref)?;
-            header.matches_kind(VMGcKind::ArrayRef)
+            header.kind().matches(VMGcKind::ArrayRef)
         });
         let arrayref = gc_ref.as_arrayref_unchecked();
         arrayref.len(store)
@@ -860,7 +857,7 @@ impl ArrayRef {
 
         let gc_ref = self.inner.try_gc_ref(&store)?;
         let header = store.require_gc_store()?.header(gc_ref)?;
-        debug_assert!(header.matches_kind(VMGcKind::ArrayRef));
+        debug_assert!(header.kind().matches(VMGcKind::ArrayRef));
 
         let len = self._len(&store)?;
 
@@ -918,14 +915,22 @@ impl ArrayRef {
     fn arrayref<'a>(&self, store: &'a AutoAssertNoGc<'_>) -> Result<&'a VMArrayRef> {
         assert!(self.comes_from_same_store(&store));
         let gc_ref = self.inner.try_gc_ref(store)?;
-        debug_assert!(self.header(store)?.matches_kind(VMGcKind::ArrayRef));
+        debug_assert!(self.header(store)?.kind().matches(VMGcKind::ArrayRef));
         Ok(gc_ref.as_arrayref_unchecked())
     }
 
     pub(crate) fn layout(&self, store: &AutoAssertNoGc<'_>) -> Result<GcArrayLayout> {
         assert!(self.comes_from_same_store(&store));
         let type_index = self.type_index(store)?;
-        super::gc_array_layout(store.engine(), type_index)
+        let layout = store
+            .engine()
+            .signatures()
+            .layout(type_index)
+            .expect("array types should have GC layouts");
+        match layout {
+            GcLayout::Array(a) => Ok(a),
+            GcLayout::Struct(_) => unreachable!(),
+        }
     }
 
     fn field_ty(&self, store: &StoreOpaque) -> Result<FieldType> {
@@ -1027,11 +1032,8 @@ impl ArrayRef {
     pub(crate) fn type_index(&self, store: &StoreOpaque) -> Result<VMSharedTypeIndex> {
         let gc_ref = self.inner.try_gc_ref(store)?;
         let header = store.require_gc_store()?.header(gc_ref)?;
-        debug_assert!(header.matches_kind(VMGcKind::ArrayRef));
-        match header.ty() {
-            Some(ty) => Ok(ty),
-            None => bail_bug!("arrayrefs should have concrete types"),
-        }
+        debug_assert!(header.kind().matches(VMGcKind::ArrayRef));
+        Ok(header.ty().expect("arrayrefs should have concrete types"))
     }
 
     /// Create a new `Rooted<ArrayRef>` from the given GC reference.

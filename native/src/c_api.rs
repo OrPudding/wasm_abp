@@ -11,7 +11,7 @@ pub extern "C" fn wasm_abp_init() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn wasm_abp_version() -> *const c_char {
-    static VERSION: &[u8] = b"wasm_abp ABI 1 (Wasmtime 50.0.1)\0";
+    static VERSION: &[u8] = b"wasm_abp ABI 1 (Wasmtime 48.0.11)\0";
     VERSION.as_ptr() as *const c_char
 }
 

@@ -22,9 +22,9 @@ Source [AstralSightStudios/AstroBox-Plugin-WIT](https://github.com/AstralSightSt
 
 ## Wasmtime
 
-Wasmtime uses Apache-2.0 WITH LLVM-exception. This repository modifies its Component call behavior for compatibility
+Wasmtime uses Apache-2.0 WITH LLVM-exception. This repository uses Wasmtime 48 LTS with a compatibility extension for legacy synchronous waits
 
-The license text is preserved in `native/vendor/wasmtime/LICENSE`. Changes are recorded in `native/patches/wasmtime-50-legacy-sync.patch`
+The license text is preserved in `licenses/Wasmtime.txt`. Changes are recorded in `native/patches/wasmtime-48-legacy-sync.patch`
 
 Source [bytecodealliance/wasmtime](https://github.com/bytecodealliance/wasmtime)
 

@@ -3,7 +3,7 @@ use crate::runtime::vm::{self, GcStore, TableElementType, VMFuncRef, VMGcRef, VM
 use crate::store::{AutoAssertNoGc, StoreInstanceId, StoreOpaque, StoreResourceLimiter};
 use crate::trampoline::generate_table_export;
 use crate::{
-    AnyRef, AsContext, AsContextMut, ExnRef, ExternRef, Func, HeapTopType, Ref, RefType,
+    AnyRef, AsContext, AsContextMut, ExnRef, ExternRef, Func, HeapType, Ref, RefType,
     StoreContextMut, TableType, Trap,
 };
 use core::iter;
@@ -219,16 +219,16 @@ impl Table {
                     .map(|r| r.unchecked_copy())
                     .map(|r| store.clone_gc_ref(&r));
                 Some(match self.ty_(&store).element().heap_type().top() {
-                    HeapTopType::Extern => {
+                    HeapType::Extern => {
                         Ref::Extern(gc_ref.map(|r| ExternRef::from_cloned_gc_ref(&mut store, r)))
                     }
-                    HeapTopType::Any => {
+                    HeapType::Any => {
                         Ref::Any(gc_ref.map(|r| AnyRef::from_cloned_gc_ref(&mut store, r)))
                     }
-                    HeapTopType::Exn => {
+                    HeapType::Exn => {
                         Ref::Exn(gc_ref.map(|r| ExnRef::from_cloned_gc_ref(&mut store, r)))
                     }
-                    HeapTopType::Func | HeapTopType::Cont => unreachable!("not GC refs"),
+                    _ => unreachable!(),
                 })
             }
             // TODO(#10248) Required to support stack switching in the embedder
@@ -330,7 +330,6 @@ impl Table {
     async fn _grow<T>(&self, store: StoreContextMut<'_, T>, delta: u64, init: Ref) -> Result<u64> {
         let store = store.0;
         let (mut limiter, store) = store.resource_limiter_and_store_opaque();
-        let limiter = limiter.as_mut();
 
         // First, type-check to make sure that `init` does indeed match this
         // table's element type.
@@ -338,14 +337,23 @@ impl Table {
         init.ensure_matches_ty(store, ty.element())
             .context("type mismatch: value does not match table element type")?;
 
-        // SAFETY: the requirement here is that the new table elements, on
-        // success, are filled in with an appropriately typed value. That's done
-        // below in `_fill`.
-        let result = unsafe {
-            self.instance
-                .get_mut(store)
-                .defined_table_grow(self.index, limiter, delta)
-                .await?
+        let result = match self
+            .instance
+            .get_mut(store)
+            .defined_table_grow_check(self.index, limiter.as_mut(), delta)
+            .await?
+        {
+            // SAFETY: the requirement here is that the new table elements, on
+            // success, are filled in with an appropriately typed value. That's
+            // done below in `_fill`.
+            Some(new_size) => unsafe {
+                self.instance.get_mut(store).defined_table_grow_unchecked(
+                    self.index,
+                    limiter.as_mut(),
+                    new_size,
+                )?
+            },
+            None => None,
         };
         let start = match result {
             // unwrap here should be ok because the runtime should always
@@ -563,9 +571,10 @@ impl Table {
 
 fn element_type(ty: &TableType) -> TableElementType {
     match ty.element().heap_type().top() {
-        HeapTopType::Func => TableElementType::Func,
-        HeapTopType::Exn | HeapTopType::Extern | HeapTopType::Any => TableElementType::GcRef,
-        HeapTopType::Cont => TableElementType::Cont,
+        HeapType::Func => TableElementType::Func,
+        HeapType::Exn | HeapType::Extern | HeapType::Any => TableElementType::GcRef,
+        HeapType::Cont => TableElementType::Cont,
+        _ => unreachable!(),
     }
 }
 
@@ -579,11 +588,11 @@ impl Ref {
             .context("type mismatch: value does not match table element type")?;
 
         match (self, ty.heap_type().top()) {
-            (Ref::Func(None), HeapTopType::Func) => {
+            (Ref::Func(None), HeapType::Func) => {
                 assert!(ty.is_nullable());
                 Ok(None)
             }
-            (Ref::Func(Some(f)), HeapTopType::Func) => {
+            (Ref::Func(Some(f)), HeapType::Func) => {
                 debug_assert!(
                     f.comes_from_same_store(store),
                     "checked in `ensure_matches_ty`"
@@ -604,7 +613,7 @@ impl Ref {
             .context("type mismatch: value does not match table element type")?;
 
         match (self, ty.heap_type().top()) {
-            (Ref::Extern(e), HeapTopType::Extern) => match e {
+            (Ref::Extern(e), HeapType::Extern) => match e {
                 None => {
                     assert!(ty.is_nullable());
                     Ok(None)
@@ -612,7 +621,7 @@ impl Ref {
                 Some(e) => Ok(Some(e.try_gc_ref(store)?)),
             },
 
-            (Ref::Any(a), HeapTopType::Any) => match a {
+            (Ref::Any(a), HeapType::Any) => match a {
                 None => {
                     assert!(ty.is_nullable());
                     Ok(None)
@@ -620,7 +629,7 @@ impl Ref {
                 Some(a) => Ok(Some(a.try_gc_ref(store)?)),
             },
 
-            (Ref::Exn(e), HeapTopType::Exn) => match e {
+            (Ref::Exn(e), HeapType::Exn) => match e {
                 None => {
                     assert!(ty.is_nullable());
                     Ok(None)

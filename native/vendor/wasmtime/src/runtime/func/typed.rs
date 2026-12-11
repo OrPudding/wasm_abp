@@ -224,7 +224,7 @@ where
 
     /// Purely a debug-mode assertion, not actually used in release builds.
     fn debug_typecheck(store: &StoreOpaque, func: VMSharedTypeIndex) {
-        let ty = FuncType::from_shared_type_index(store.engine(), func).unwrap();
+        let ty = FuncType::from_shared_type_index(store.engine(), func);
         Params::typecheck(store.engine(), ty.params(), TypeCheckPosition::Param)
             .expect("params should match");
         Results::typecheck(store.engine(), ty.results(), TypeCheckPosition::Result)
@@ -294,9 +294,10 @@ pub unsafe trait WasmTy: Send {
                 // parameters, and fall back to dynamic type checks on the
                 // arguments passed to each invocation, as necessary.
                 (Some(expected_ref), Some(actual_ref)) if actual_ref.heap_type().is_concrete() => {
-                    let expected_top = HeapType::from(expected_ref.heap_type().top());
-                    let actual_top = HeapType::from(actual_ref.heap_type().top());
-                    expected_top.ensure_matches(engine, &actual_top)
+                    expected_ref
+                        .heap_type()
+                        .top()
+                        .ensure_matches(engine, &actual_ref.heap_type().top())
                 }
                 _ => expected.ensure_matches(engine, &actual),
             },

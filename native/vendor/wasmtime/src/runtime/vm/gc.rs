@@ -8,8 +8,6 @@ mod disabled;
 #[cfg(not(feature = "gc"))]
 pub use disabled::*;
 
-#[cfg(feature = "stack-switching")]
-mod cont_ref;
 mod data;
 mod func_ref;
 mod gc_ref;
@@ -17,8 +15,6 @@ mod gc_runtime;
 mod host_data;
 mod i31;
 
-#[cfg(feature = "stack-switching")]
-pub use cont_ref::*;
 pub use data::*;
 pub use func_ref::*;
 pub use gc_ref::*;
@@ -26,7 +22,6 @@ pub use gc_runtime::*;
 pub use host_data::*;
 pub use i31::*;
 
-use crate::bail_bug;
 use crate::hash_map::HashMap;
 use crate::module::ModuleRegistry;
 use crate::prelude::*;
@@ -58,10 +53,6 @@ pub struct GcStore {
 
     /// The function-references table for this GC heap.
     pub func_ref_table: FuncRefTable,
-
-    /// The continuation references table for this GC heap.
-    #[cfg(feature = "stack-switching")]
-    pub cont_ref_table: ContRefTable,
 
     /// The total allocated bytes recorded after the last GC collection.
     /// `None` if no collection has been performed yet. Used by the
@@ -105,8 +96,6 @@ impl GcStore {
     ) -> Self {
         let host_data_table = ExternRefHostDataTable::default();
         let func_ref_table = FuncRefTable::default();
-        #[cfg(feature = "stack-switching")]
-        let cont_ref_table = ContRefTable::default();
 
         let _ = &gc_zeal_alloc_counter;
 
@@ -115,8 +104,6 @@ impl GcStore {
             gc_heap,
             host_data_table,
             func_ref_table,
-            #[cfg(feature = "stack-switching")]
-            cont_ref_table,
             last_post_gc_allocated_bytes: None,
             #[cfg(gc_zeal)]
             gc_zeal_alloc_counter,
@@ -162,10 +149,7 @@ impl GcStore {
     /// Get the kind of the given GC reference.
     pub fn kind(&self, gc_ref: &VMGcRef) -> Result<VMGcKind> {
         debug_assert!(!gc_ref.is_i31());
-        match self.header(gc_ref)?.kind() {
-            Some(kind) => Ok(kind),
-            None => bail_bug!("invalid `VMGcKind`"),
-        }
+        Ok(self.header(gc_ref)?.kind())
     }
 
     /// Get the header of the given GC reference.
@@ -468,5 +452,60 @@ impl TraceInfo {
                     .collect(),
             },
         }
+    }
+}
+
+/// A hasher that doesn't hash, for use in hash maps such as the GC
+/// trace-info map and the store's subtype-check cache, where we are
+/// just using scalar keys and aren't overly concerned with collision-based DoS.
+#[derive(Default)]
+pub struct NopHasher(u64);
+
+impl core::hash::BuildHasher for NopHasher {
+    type Hasher = Self;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        NopHasher::default()
+    }
+}
+
+impl core::hash::Hasher for NopHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0.to_ne_bytes();
+        let n = hash.len().min(bytes.len());
+        hash[..n].copy_from_slice(bytes);
+        self.0 = u64::from_ne_bytes(hash);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i.into());
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(i.into())
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i.into())
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i.try_into().unwrap());
     }
 }

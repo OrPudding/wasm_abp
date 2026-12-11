@@ -2,19 +2,18 @@
 
 use crate::RootSet;
 use crate::error::{Context, ensure};
-use crate::hash_map::HashMap;
 use crate::module::ModuleRegistry;
 use crate::store::{
     Asyncness, AutoAssertNoGc, InstanceId, StoreOpaque, StoreResourceLimiter, yield_now,
 };
 use crate::type_registry::RegisteredType;
 use crate::vm::{
-    self, Backtrace, Frame, GcRootsList, GcStore, InstanceAllocationRequest, NopHasher,
-    SendSyncPtr, StoreGcHostAllocTypes, TraceInfo, VMGcRef,
+    self, Backtrace, Frame, GcRootsList, GcStore, InstanceAllocationRequest, SendSyncPtr,
+    StoreGcHostAllocTypes, TraceInfo, VMGcRef,
 };
 use crate::{
-    Engine, ExnRef, GcHeapOutOfMemory, Result, Rooted, Store, StoreContextMut, Tag,
-    ThrownException, bail,
+    Engine, ExnRef, GcHeapOutOfMemory, Result, Rooted, Store, StoreContextMut, ThrownException,
+    bail,
 };
 use core::fmt;
 use core::mem::ManuallyDrop;
@@ -44,27 +43,6 @@ pub(crate) struct StoreGcData {
     /// refinement of `VMGcRef`, but rooting APIs right now make it difficult to
     /// work with that directly so this is stored as `VMGcRef` instead.
     pending_exception: Option<VMGcRef>,
-
-    /// A store-local cache of engine-level subtype checks.
-    ///
-    /// Dynamic subtype checks (e.g. for `ref.cast` instructions) consult the
-    /// engine's type registry, which is protected by a read-write lock.
-    /// Testing locally shows that parallel readers take a significant
-    /// performance hit when using this lock (as measured with `wasmtime
-    /// serve`). Thus this cache is intended to serve as a fast path where the
-    /// lock need not be hit at all.
-    ///
-    /// Note that the size of this cache is currently bounded to a fixed size.
-    /// Once this cache is full then all future consultations which aren't in
-    /// the cache go upstream to the engine itself (slow). In the future
-    /// this'll either be removed entirely (see #13484) or will have some sort
-    /// of LRU-like behavior.
-    ///
-    /// FIXME(#13484) this field is a temporary workaround for a "true
-    /// solution" where supertypes are stored inline in a compiled-code-visible
-    /// location which means that a libcall isn't needed at all (nor
-    /// synchronization) to determine subtype/supertype relationships.
-    subtype_check_cache: HashMap<u64, bool, NopHasher>,
 }
 
 impl<T> Store<T> {
@@ -93,36 +71,6 @@ impl<T> Store<T> {
     /// heap has not been initialized yet.
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc_heap_capacity()
-    }
-
-    /// Manually grow the GC heap by at least `bytes` bytes.
-    ///
-    /// This method will attempt to increase the size of the GC heap used for GC
-    /// objects by at least `bytes` bytes. The current capacity of the GC heap
-    /// can be determined by looking at [`Store::gc_heap_capacity`].
-    ///
-    /// This method can be useful, for example, to pre-allocate space in the GC
-    /// heap for guests that are known to have GC-heavy workloads. This can help
-    /// amortize startup costs in some situations.
-    ///
-    /// Note that GC heap capacity does not mean that an `(array i8)` of size
-    /// equal to the heap's capacity will succeed. Wasmtime's GC implementations
-    /// are responsible for how the heap is used and divvy'd up. As a result
-    /// the growth here does not have a precise semantic meaning and instead
-    /// it's recommended to primarily use this for performance tuning.
-    ///
-    /// # Errors
-    ///
-    /// GC heap growth is a resource-consuming operation that can fail for a
-    /// number of reasons:
-    ///
-    /// * The OS might reject growth of the GC heap.
-    /// * The GC heap's configuration may not allow it to grow further.
-    /// * The store's resource limiter might reject the growth.
-    /// * This method was used when the [`Store::gc_heap_grow_async`] method
-    ///   must be used instead.
-    pub fn gc_heap_grow(&mut self, bytes: u64) -> Result<()> {
-        StoreContextMut(&mut self.inner).gc_heap_grow(bytes)
     }
 
     /// Set an exception as the currently pending exception, and
@@ -194,14 +142,6 @@ impl<'a, T> StoreContextMut<'a, T> {
             Asyncness::No,
         ))?;
         Ok(())
-    }
-
-    /// Manually grow the GC heap by at least `bytes` bytes.
-    ///
-    /// For more information, see the documentation of [`Store::gc_heap_grow`].
-    pub fn gc_heap_grow(&mut self, bytes: u64) -> Result<()> {
-        let (mut limiter, store) = self.0.validate_sync_resource_limiter_and_store_opaque()?;
-        vm::assert_ready(store.grow_gc_heap(limiter.as_mut(), bytes, crate::store::Asyncness::No))
     }
 
     /// Set an exception as the currently pending exception, and
@@ -313,7 +253,7 @@ impl StoreOpaque {
     /// Returns an error if growing the GC heap fails.
     pub(crate) async fn grow_gc_heap(
         &mut self,
-        mut limiter: Option<&mut StoreResourceLimiter<'_>>,
+        limiter: Option<&mut StoreResourceLimiter<'_>>,
         bytes_needed: u64,
         asyncness: Asyncness,
     ) -> Result<()> {
@@ -339,9 +279,6 @@ impl StoreOpaque {
                 "needs_gc_before_next_growth should return false after a GC"
             );
         }
-
-        // Make sure the GC heap is actually allocated to get grown.
-        self.ensure_gc_store(limiter.as_deref_mut()).await?;
 
         let page_size = self.engine().tunables().gc_heap_memory_type().page_size();
 
@@ -585,15 +522,7 @@ impl StoreOpaque {
         // later. This method is primarily called right now to determine if
         // there's a handler for an exception, and by returning `None` here this
         // turns into just any old embedder error.
-        let (instance, index) = pending_exnref
-            .into_exnref_unchecked()
-            .tag(&mut store)
-            .ok()?;
-
-        // Validate the heap-derived indices: handler lookup only compares them
-        // against live tags, so an unvalidated pair can match the wrong
-        // handler, which then decodes the payload at the wrong types.
-        Some(Tag::from_raw_indices(&store, instance, index)?.to_raw_indices())
+        pending_exnref.into_exnref_unchecked().tag(&mut store).ok()
     }
 
     /// Get an owned rooted reference to the pending exception,
@@ -844,42 +773,22 @@ impl StoreOpaque {
 
     #[cfg(feature = "stack-switching")]
     fn trace_wasm_continuation_roots(&mut self, gc_roots_list: &mut GcRootsList) {
-        use crate::vm::{VMPayloads, VMStackState, ValRaw};
-
-        unsafe fn trace_payload_roots(gc_roots_list: &mut GcRootsList, payloads: &VMPayloads) {
-            let gc_ref_data = payloads.gc_ref_data;
-            let payloads = &payloads.buffer;
-            assert!(payloads.length <= payloads.capacity);
-            let Some(gc_ref_data) = gc_ref_data else {
-                return;
-            };
-            let gc_ref_data = gc_ref_data.as_ptr();
-            let data = payloads
-                .data
-                .expect("payload GC metadata requires an allocated payload buffer")
-                .as_ptr();
-
-            for index in 0..usize::try_from(payloads.length).unwrap() {
-                let marker = unsafe { gc_ref_data.add(index).read() };
-                if marker == wasmtime_environ::CONTINUATION_PAYLOAD_GC_REF {
-                    let slot = unsafe { data.cast::<ValRaw>().add(index).cast::<u32>() };
-                    unsafe {
-                        StoreOpaque::trace_wasm_stack_slot(gc_roots_list, slot);
-                    }
-                }
-            }
-        }
+        use crate::vm::VMStackState;
 
         log::trace!("Begin trace GC roots :: continuations");
 
         for continuation in &self.continuations {
             let state = continuation.common_stack_information.state;
 
+            // FIXME(frank-emrich) In general, it is not enough to just trace
+            // through the stacks of continuations; we also need to look through
+            // their `cont.bind` arguments. However, we don't currently have
+            // enough RTTI information to check if any of the values in the
+            // buffers used by `cont.bind` are GC values. As a workaround, note
+            // that we currently disallow cont.bind-ing GC values altogether.
+            // This way, it is okay not to check them here.
             match state {
                 VMStackState::Suspended => {
-                    unsafe {
-                        trace_payload_roots(gc_roots_list, &continuation.values);
-                    }
                     Backtrace::trace_suspended_continuation(self, continuation.deref(), |frame| {
                         Self::trace_wasm_stack_frame(self.modules(), gc_roots_list, frame);
                         core::ops::ControlFlow::Continue(())
@@ -893,11 +802,8 @@ impl StoreOpaque {
                     // either case things should be handled correctly when traversing
                     // further along in the chain, nothing required at this point.
                 }
-                VMStackState::Fresh => unsafe {
-                    trace_payload_roots(gc_roots_list, &continuation.args);
-                },
-                VMStackState::Returned | VMStackState::Trapped => {
-                    // Terminal continuations have no live GC values.
+                VMStackState::Fresh | VMStackState::Returned | VMStackState::Trapped => {
+                    // Fresh/terminal continuations have no live GC values on their stack.
                 }
             }
         }
@@ -1074,36 +980,6 @@ impl StoreOpaque {
         self.gc_data
             .gc_roots
             .exit_lifo_scope(self.gc_store.as_mut(), scope);
-    }
-
-    /// Is type `sub` a subtype of `sup`?
-    ///
-    /// Equivalent to `self.engine().signatures().is_subtype(sub, sup)` but
-    /// caches results store-locally to avoid contention on the engine's type
-    /// registry lock. See the documentation of the `subtype_check_cache` field
-    /// for details.
-    pub(crate) fn is_subtype_cached(
-        &mut self,
-        sub: wasmtime_environ::VMSharedTypeIndex,
-        sup: wasmtime_environ::VMSharedTypeIndex,
-    ) -> bool {
-        const MAX_SIZE: usize = 1 << 16; // 64k entries
-
-        let key = (u64::from(sub.as_u32()) << 32) | u64::from(sup.as_u32());
-        let engine_answer = || self.engine.signatures().is_subtype(sub, sup);
-        if self.gc_data.subtype_check_cache.len() < MAX_SIZE {
-            *self
-                .gc_data
-                .subtype_check_cache
-                .entry(key)
-                .or_insert_with(engine_answer)
-        } else {
-            self.gc_data
-                .subtype_check_cache
-                .get(&key)
-                .copied()
-                .unwrap_or_else(engine_answer)
-        }
     }
 }
 

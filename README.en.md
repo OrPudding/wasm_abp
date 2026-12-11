@@ -54,6 +54,9 @@ hooks:
   user_defines:
     wasm_abp:
       native_library: /absolute/path/to/library
+      # Optional target-specific overrides take precedence
+      native_library_aarch64-linux-android: /path/to/android/libwasm_abp.so
+      native_library_aarch64-apple-darwin: /path/to/macos/libwasm_abp.dylib
 ~~~
 
 Apply the same configuration to this package’s `pubspec.yaml` when running its checks and tests

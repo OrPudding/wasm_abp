@@ -69,7 +69,7 @@ jobs:
               raise SystemExit('Workflow Flutter version does not match .fvmrc')
           PYTHON
 
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ join(matrix.targets, ',') }}
 

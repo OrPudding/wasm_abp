@@ -1,0 +1,83 @@
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -201,6 +201,7 @@
+     pub(crate) x86_float_abi_ok: Option<bool>,
+     pub(crate) shared_memory: bool,
+     pub(crate) rr_config: RRConfig,
++    pub(crate) legacy_component_sync_suspension: bool,
+ }
+ 
+ /// User-provided configuration for the compiler.
+@@ -317,6 +318,7 @@
+             x86_float_abi_ok: None,
+             shared_memory: false,
+             rr_config: RRConfig::None,
++            legacy_component_sync_suspension: false,
+         };
+         ret.wasm_backtrace_details(WasmBacktraceDetails::Environment);
+         ret
+@@ -3322,6 +3324,13 @@
+     /// This option is `false` by default.
+     pub fn shared_memory(&mut self, enable: bool) -> &mut Self {
+         self.shared_memory = enable;
++        self
++    }
++
++    /// Allows pre-standard Component Model guests to suspend synchronous calls.
++    /// This compatibility extension is disabled by default.
++    pub fn legacy_component_sync_suspension(&mut self, enable: bool) -> &mut Self {
++        self.legacy_component_sync_suspension = enable;
+         self
+     }
+ 
+--- a/src/runtime/component/concurrent.rs
++++ b/src/runtime/component/concurrent.rs
+@@ -2026,7 +2026,7 @@
+         let instance = state.get_mut(task)?.instance.instance;
+         let task_may_block = self.component_instance(instance).get_task_may_block();
+ 
+-        if task_may_block {
++        if task_may_block || self.engine().config().legacy_component_sync_suspension {
+             Ok(())
+         } else {
+             Err(Trap::CannotBlockSyncTask.into())
+@@ -5285,6 +5285,7 @@
+ 
+ /// Represents the Component Model Async state of a store.
+ pub struct ConcurrentState {
++    pub(crate) legacy_sync_suspension: bool,
+     /// The currently running thread, if any.
+     ///
+     /// Note that we lazily materialize threads on-demand and this field is not
+@@ -5358,6 +5359,7 @@
+ impl Default for ConcurrentState {
+     fn default() -> Self {
+         Self {
++            legacy_sync_suspension: false,
+             unforced_current_thread: CurrentThread::None,
+             table: AlwaysMut::new(ResourceTable::new()),
+             futures: AlwaysMut::new(Some(FuturesUnordered::new())),
+@@ -5654,8 +5656,9 @@
+     }
+ 
+     fn may_block(&mut self, task: TableId<GuestTask>) -> Result<bool> {
++        let legacy = self.legacy_sync_suspension;
+         let task = self.get_mut(task)?;
+-        Ok(task.async_function || task.returned_or_cancelled())
++        Ok(legacy || task.async_function || task.returned_or_cancelled())
+     }
+ 
+     /// Used by `ResourceTables` to acquire the current `CallContext` for the
+--- a/src/runtime/component/store.rs
++++ b/src/runtime/component/store.rs
+@@ -112,7 +112,9 @@
+             task_state: if engine.tunables().concurrency_support {
+                 #[cfg(feature = "component-model-async")]
+                 {
+-                    ComponentTaskState::Concurrent(Default::default())
++                    let mut state = ConcurrentState::default();
++                    state.legacy_sync_suspension = engine.config().legacy_component_sync_suspension;
++                    ComponentTaskState::Concurrent(state)
+                 }
+                 #[cfg(not(feature = "component-model-async"))]
+                 {

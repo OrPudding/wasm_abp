@@ -14,8 +14,8 @@ use super::VMArrayRef;
 use super::trace_infos::TraceInfos;
 use crate::runtime::vm::{
     ExternRefHostDataId, GarbageCollection, GcHeap, GcHeapObject, GcProgress, GcRootsIter,
-    GcRuntime, GcStoreTraceState, SendSyncUnsafeCell, TraceInfo, TypedGcRef, VMCopyingHeader,
-    VMCopyingHeapData, VMExternRef, VMGcHeader, VMGcRef, VMMemoryDefinition,
+    GcRuntime, GcStoreTraceState, SendSyncUnsafeCell, TraceInfo, TypedGcRef, VMExternRef,
+    VMGcHeader, VMGcRef, VMMemoryDefinition,
 };
 use crate::{Engine, bail_bug, prelude::*};
 use core::{
@@ -46,6 +46,13 @@ unsafe impl GcRuntime for CopyingCollector {
         let heap = CopyingHeap::new()?;
         Ok(Box::new(heap) as _)
     }
+}
+
+/// The common header for all objects in the copying collector.
+#[repr(C)]
+struct VMCopyingHeader {
+    header: VMGcHeader,
+    object_size: u32,
 }
 
 // Safety: All copying collector objects have a `VMCopyingHeader`.
@@ -144,7 +151,7 @@ struct VMCopyingArrayHeader {
 unsafe impl GcHeapObject for VMCopyingArrayHeader {
     #[inline]
     fn is(header: &VMGcHeader) -> bool {
-        header.kind() == Some(VMGcKind::ArrayRef)
+        header.kind() == VMGcKind::ArrayRef
     }
 }
 
@@ -155,9 +162,8 @@ struct VMCopyingExternRef {
     /// fields aren't overwritten after copying to the new semi-space.
     header: VMCopyingHeaderAndForwardingRef,
 
-    /// The raw encoding of this ref's `ExternRefHostDataId`; the ID type does
-    /// not accept every bit pattern, and heap bytes are untrusted.
-    host_data: u32,
+    /// The ID of this ref's data in the `ExternRefHostDataTable`.
+    host_data: ExternRefHostDataId,
 
     /// Link to the next `externref` in this semi-space.
     next_extern_ref: Option<VMExternRef>,
@@ -166,24 +172,30 @@ struct VMCopyingExternRef {
 unsafe impl GcHeapObject for VMCopyingExternRef {
     #[inline]
     fn is(header: &VMGcHeader) -> bool {
-        header.kind() == Some(VMGcKind::ExternRef)
+        header.kind() == VMGcKind::ExternRef
     }
 }
 
-/// A [`VMCopyingHeapData`] as this heap owns it.
+/// JIT-accessible bump-allocation state for the copying collector.
 ///
-/// Compiled Wasm holds a pointer to the inner `VMCopyingHeapData` and bumps its
-/// allocation pointer, so all of the runtime's own accesses go through an
-/// `UnsafeCell`. Both this wrapper and `SendSyncUnsafeCell` are
-/// `repr(transparent)`, so the layout that compiled code sees is exactly the
-/// generated one.
+/// NB: Layout is defined by constants in `wasmtime_environ::copying`. Keep in
+/// sync!
 #[derive(Default)]
-#[repr(transparent)]
-struct VMCopyingHeapDataCell {
-    inner: SendSyncUnsafeCell<VMCopyingHeapData>,
+#[repr(C)]
+struct VMCopyingHeapDataInner {
+    /// Current bump pointer (index into the GC heap).
+    bump_ptr: u32,
+    /// End of the active semi-space.
+    active_space_end: u32,
 }
 
-impl VMCopyingHeapDataCell {
+#[derive(Default)]
+#[repr(transparent)]
+struct VMCopyingHeapData {
+    inner: SendSyncUnsafeCell<VMCopyingHeapDataInner>,
+}
+
+impl VMCopyingHeapData {
     fn bump_ptr(&self) -> u32 {
         // Safety: `inner` is valid to read from.
         unsafe { (*self.inner.get()).bump_ptr }
@@ -254,7 +266,7 @@ struct CopyingHeap {
     ///
     /// NB: The bump pointer is written to by compiled Wasm code via the pointer
     /// returned by `vmctx_gc_heap_data`.
-    vmctx_data: VMCopyingHeapDataCell,
+    vmctx_data: VMCopyingHeapData,
 
     /// The start of the active semi-space.
     active_space_start: u32,
@@ -295,7 +307,7 @@ impl CopyingHeap {
             no_gc_count: 0,
             memory: None,
             vmmemory: None,
-            vmctx_data: VMCopyingHeapDataCell::default(),
+            vmctx_data: VMCopyingHeapData::default(),
             active_space_start: 0,
             idle_space_start: 0,
             idle_space_end: 0,
@@ -565,7 +577,8 @@ survived collection, since the active space is the same size as the idle space",
         if self
             .index(copying_ref(&to_ref))?
             .header
-            .matches_kind(VMGcKind::ExternRef)
+            .kind()
+            .matches(VMGcKind::ExternRef)
         {
             let old_head = self.active_extern_ref_set_head.take();
             self.index_mut::<VMCopyingExternRef>(to_ref.as_typed_unchecked())?
@@ -625,7 +638,7 @@ survived collection, since the active space is the same size as the idle space",
                 let Some(ty) = ty else {
                     bail_bug!("out-of-line trace info but no type index");
                 };
-                match trace_infos.trace_info(&ty, trace_state)? {
+                match trace_infos.trace_info(&ty, trace_state) {
                     TraceInfo::Struct { gc_ref_offsets } => {
                         for &offset in gc_ref_offsets {
                             self.scan_field(object_start, offset)?;
@@ -779,7 +792,7 @@ unsafe impl GcHeap for CopyingHeap {
         // Take the old list head before borrowing self mutably through index_mut.
         let old_head = self.active_extern_ref_set_head.take();
         let externref_obj = self.index_mut::<VMCopyingExternRef>(gc_ref.as_typed_unchecked())?;
-        externref_obj.host_data = host_data.into_raw();
+        externref_obj.host_data = host_data;
         externref_obj.next_extern_ref = old_head;
         let externref = gc_ref.into_externref_unchecked();
         self.active_extern_ref_set_head = Some(externref.unchecked_copy());
@@ -788,18 +801,16 @@ unsafe impl GcHeap for CopyingHeap {
 
     fn externref_host_data(&self, externref: &VMExternRef) -> Result<ExternRefHostDataId> {
         let typed_ref = externref_to_copying(externref);
-        match ExternRefHostDataId::from_raw(self.index(typed_ref)?.host_data) {
-            Some(id) => Ok(id),
-            None => bail_bug!("invalid `ExternRefHostDataId`"),
-        }
+        Ok(self.index(typed_ref)?.host_data)
     }
 
     fn header(&self, gc_ref: &VMGcRef) -> Result<&VMGcHeader> {
         let header: &VMGcHeader = self.index(gc_ref.as_typed_unchecked())?;
 
         debug_assert!(
-            header.kind().is_some(),
-            "header: invalid VMGcKind at gc_ref {gc_ref:#p}",
+            VMGcKind::try_from_u32(header.kind().as_u32()).is_some(),
+            "header: invalid VMGcKind {:#010x} at gc_ref {gc_ref:#p}",
+            header.kind().as_u32(),
         );
 
         Ok(header)
@@ -809,8 +820,9 @@ unsafe impl GcHeap for CopyingHeap {
         let header: &mut VMGcHeader = self.index_mut(gc_ref.as_typed_unchecked())?;
 
         debug_assert!(
-            header.kind().is_some(),
-            "header_mut: invalid VMGcKind at gc_ref {gc_ref:#p}",
+            VMGcKind::try_from_u32(header.kind().as_u32()).is_some(),
+            "header_mut: invalid VMGcKind {:#010x} at gc_ref {gc_ref:#p}",
+            header.kind().as_u32(),
         );
 
         Ok(header)
@@ -1113,7 +1125,6 @@ impl CopyingCollection<'_, '_> {
     /// linked list and deallocating host data for any that were not forwarded.
     fn sweep_extern_refs(&mut self) -> Result<()> {
         log::trace!("Begin sweeping `externref`s");
-
         let mut link = self.heap.idle_extern_ref_set_head.take();
         while let Some(externref) = link {
             let gc_ref = externref.as_gc_ref();
@@ -1121,14 +1132,8 @@ impl CopyingCollection<'_, '_> {
             let header = self.heap.index(copying_ref(gc_ref))?;
             if !header.copied() {
                 let typed: &TypedGcRef<VMCopyingExternRef> = gc_ref.as_typed_unchecked();
-                match ExternRefHostDataId::from_raw(self.heap.index(typed)?.host_data) {
-                    Some(id) => {
-                        self.trace_state.host_data_table.dealloc(id)?;
-                    }
-                    None => {
-                        bail_bug!("invalid `ExternRefHostDataId`");
-                    }
-                }
+                let host_data_id = self.heap.index(typed)?.host_data;
+                self.trace_state.host_data_table.dealloc(host_data_id)?;
             }
             link = self
                 .heap
@@ -1215,6 +1220,7 @@ impl Drop for CopyingCollection<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wasmtime_environ::{HostPtr, PtrSize};
 
     #[test]
     fn vm_copying_header_size_align() {
@@ -1263,6 +1269,46 @@ mod tests {
             wasmtime_environ::copying::FORWARDING_REF_OFFSET as usize
                 + core::mem::size_of::<Option<VMGcRef>>()
                 <= wasmtime_environ::copying::MIN_OBJECT_SIZE as usize,
+        );
+    }
+
+    #[test]
+    fn vm_copying_heap_data_bump_ptr_offset() {
+        assert_eq!(
+            HostPtr.vmcopying_heap_data_bump_ptr() as usize,
+            core::mem::offset_of!(VMCopyingHeapDataInner, bump_ptr),
+        );
+    }
+
+    #[test]
+    fn vm_copying_heap_data_active_space_end_offset() {
+        assert_eq!(
+            HostPtr.vmcopying_heap_data_active_space_end() as usize,
+            core::mem::offset_of!(VMCopyingHeapDataInner, active_space_end),
+        );
+    }
+
+    #[test]
+    fn vm_copying_heap_data_size() {
+        assert_eq!(
+            HostPtr.size_of_vmcopying_heap_data() as usize,
+            core::mem::size_of::<VMCopyingHeapData>(),
+        );
+        assert_eq!(
+            HostPtr.size_of_vmcopying_heap_data() as usize,
+            core::mem::size_of::<VMCopyingHeapDataInner>(),
+        );
+    }
+
+    #[test]
+    fn vm_copying_heap_data_align() {
+        assert_eq!(
+            HostPtr.align_of_vmcopying_heap_data() as usize,
+            core::mem::align_of::<VMCopyingHeapData>(),
+        );
+        assert_eq!(
+            HostPtr.align_of_vmcopying_heap_data() as usize,
+            core::mem::align_of::<VMCopyingHeapDataInner>(),
         );
     }
 
