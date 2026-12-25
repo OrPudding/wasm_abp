@@ -268,7 +268,8 @@ pub fn register_host_interfaces(
     let engine = crate::component::get_engine();
     for (namespace, item) in component.component_type().imports(engine) {
         if !(namespace.starts_with("astrobox:psys-host/")
-            || namespace.starts_with("astrobox:psys-host-v4/"))
+            || namespace.starts_with("astrobox:psys-host-v4/")
+            || namespace.starts_with("astrobox:psys-web-v5/"))
         {
             continue;
         }
@@ -299,7 +300,9 @@ pub fn register_host_interfaces(
                     name,
                     format!(
                         "{}.{name}",
-                        if interface == "ui-v3" {
+                        if namespace.starts_with("astrobox:psys-web-v5/") && interface == "host" {
+                            "web"
+                        } else if interface == "ui-v3" {
                             "ui"
                         } else {
                             interface

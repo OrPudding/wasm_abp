@@ -11,7 +11,7 @@ pub extern "C" fn wasm_abp_init() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn wasm_abp_version() -> *const c_char {
-    static VERSION: &[u8] = b"wasm_abp ABI 1 (Wasmtime 48.0.11)\0";
+    static VERSION: &[u8] = b"wasm_abp ABI 1 (Wasmtime 48.0.12)\0";
     VERSION.as_ptr() as *const c_char
 }
 
@@ -251,6 +251,20 @@ fn component_json_command(
 pub extern "C" fn wasm_abp_component_poll(handle: i64) -> *mut c_char {
     match guarded(|| component::poll_component_events(handle)) {
         Ok(json) => CString::new(json).unwrap().into_raw(),
+        Err(error) => {
+            set_last_error(error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_abp_component_imports(handle: i64) -> *mut c_char {
+    clear_last_error();
+    match guarded(|| component::imported_interfaces(handle)) {
+        Ok(names) => CString::new(serde_json::to_string(&names).unwrap())
+            .unwrap()
+            .into_raw(),
         Err(error) => {
             set_last_error(error);
             std::ptr::null_mut()

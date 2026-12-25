@@ -18,6 +18,19 @@ final class AbpComponent {
   int get handle => _handle;
   bool get isDisposed => _disposed;
 
+  List<String> get importedInterfaces {
+    final pointer = _bindings.componentImports(_handle);
+    if (pointer == nullptr)
+      throw WasmAbpException(
+        _bindings.readLastError() ?? 'Import inspection failed',
+      );
+    try {
+      return (jsonDecode(pointer.toDartString()) as List).cast<String>();
+    } finally {
+      _bindings.freeString(pointer);
+    }
+  }
+
   static bool get isRuntimeLoaded => ComponentBindings.isLoaded;
   static Map<String, Object?> get runtimeDiagnostics =>
       ComponentBindings.instance.diagnostics;

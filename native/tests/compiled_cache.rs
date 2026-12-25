@@ -189,3 +189,93 @@ fn clearing_waits_for_an_inflight_disk_writer() {
     std::fs::remove_dir_all(root).unwrap();
     assert_eq!(*object, vec![42]);
 }
+
+#[test]
+fn pruning_protects_shared_active_code_and_expires_it_after_release() {
+    const NAME: &str = "pruning_protects_shared_active_code_and_expires_it_after_release";
+    if std::env::var_os("ORONBOX_PRUNE_CHILD").is_none() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("ORONBOX_PRUNE_CHILD", "1")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("oronbox-prune-{}", std::process::id()));
+    configure(root.to_str().unwrap()).unwrap();
+    let cache = CompilationCache::<Vec<u8>>::default();
+    let first = cache
+        .acquire(
+            b"shared",
+            "runtime",
+            "core",
+            |_| unreachable!(),
+            || Ok(vec![7]),
+            |bytes| Ok(bytes.clone()),
+        )
+        .unwrap();
+    let second = first.clone();
+    let folder = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "cwasm"))
+        .unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    drop(first);
+    assert_eq!(compiled_cache::prune(Some(&Default::default())).unwrap(), 0);
+    assert!(path.exists());
+    drop(second);
+    assert!(compiled_cache::prune(None).unwrap() > 0);
+    assert!(!path.exists());
+    let pinned = cache
+        .acquire(
+            b"large-shared",
+            "runtime",
+            "core",
+            |_| unreachable!(),
+            || Ok(vec![8]),
+            |bytes| Ok(bytes.clone()),
+        )
+        .unwrap();
+    let folder = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let artifact = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "cwasm"))
+        .unwrap();
+    // A sparse file tests the capacity policy without allocating hundreds of MiB.
+    std::fs::File::options()
+        .write(true)
+        .open(&artifact)
+        .unwrap()
+        .set_len(257 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(compiled_cache::prune(None).unwrap(), 0);
+    assert!(
+        artifact.exists(),
+        "capacity is soft while the compiled object is active"
+    );
+    drop(pinned);
+    assert_eq!(compiled_cache::prune(None).unwrap(), 257 * 1024 * 1024);
+    assert!(!artifact.exists());
+    configure("").unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

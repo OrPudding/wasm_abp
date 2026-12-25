@@ -275,14 +275,14 @@ fn wasi_cli_exit_with_code_links_and_reports_guest_exit() {
 #[test]
 fn supported_api_levels_share_wasi_p3_and_reject_unknown_levels() {
     let bytes = include_bytes!("fixtures/wasi_p3_environment.wasm");
-    for api in 1..=4 {
+    for api in 1..=5 {
         let component = compile_component_for_api(bytes, api).unwrap();
         let instance = instantiate_component(component, &[]).unwrap();
         assert!(drop_component_instance(instance));
         assert!(!drop_component_instance(instance));
         assert!(drop_component(component));
     }
-    assert!(compile_component_for_api(bytes, 5).is_err());
+    assert!(compile_component_for_api(bytes, 6).is_err());
 }
 
 #[test]
@@ -450,4 +450,59 @@ fn legacy_wait_mode_does_not_allow_ancestor_component_reentry() {
         result.contains("cannot enter component instance"),
         "{result}"
     );
+}
+
+#[test]
+fn v5_backend_links_and_web_requests_return_json() {
+    let component = compile_component_for_api(include_bytes!("fixtures/web_v5.wasm"), 5).unwrap();
+    assert!(wasm_abp::component::imported_interfaces(component)
+        .unwrap()
+        .is_empty());
+    let instance = instantiate_component(component, &[]).unwrap();
+    call_component_on_load(instance).unwrap();
+    wasm_abp::component::submit_component_call(
+        instance,
+        r#"{"id":1,"name":"on-web-request","args":["fixture","null"]}"#,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let events: Vec<serde_json::Value> =
+            serde_json::from_str(&wasm_abp::component::poll_component_events(instance).unwrap())
+                .unwrap();
+        if events
+            .iter()
+            .any(|event| event["id"] == 1 && event["value"] == "true")
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "Web response not delivered: {events:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    wasm_abp::component::submit_component_call(
+        instance,
+        r#"{"id":2,"name":"on-web-request","args":["fail","null"]}"#,
+    )
+    .unwrap();
+    loop {
+        let events: Vec<serde_json::Value> =
+            serde_json::from_str(&wasm_abp::component::poll_component_events(instance).unwrap())
+                .unwrap();
+        if events
+            .iter()
+            .any(|event| event["id"] == 2 && event["error"] == "nope")
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "Web error not delivered"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop_component_instance(instance);
+    drop_component(component);
 }

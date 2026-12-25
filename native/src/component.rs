@@ -311,7 +311,7 @@ pub fn compile_component(wasm_bytes: &[u8]) -> Result<i64, String> {
 
 pub fn compile_component_for_api(bytes: &[u8], api_level: u32) -> Result<i64, String> {
     match api_level {
-        1..=4 => compile_component(bytes),
+        1..=5 => compile_component(bytes),
         _ => Err(format!("unsupported plugin API level {api_level}")),
     }
 }
@@ -369,6 +369,11 @@ pub fn instantiate_component(
     };
 
     let engine = get_engine();
+    let v5 = comp_entry
+        .component
+        .component_type()
+        .exports(engine)
+        .any(|(name, _)| name == "astrobox:psys-web-v5/backend");
     let rendered_ui = Arc::new(Mutex::new(None));
     let next_node_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
@@ -376,6 +381,9 @@ pub fn instantiate_component(
     let bridge = Arc::new(ComponentBridge::default());
     let mut wasi_builder = WasiCtxBuilder::new();
     wasi_builder.inherit_stdout().inherit_stderr();
+    if v5 {
+        crate::v5_network::configure(&mut wasi_builder, bridge.clone());
+    }
     for (guest, host) in preopens {
         wasi_builder
             .preopened_dir(
@@ -423,10 +431,17 @@ pub fn instantiate_component(
     let mut linker = Linker::new(engine);
 
     {
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| e.to_string())?;
+        if v5 {
+            crate::v5_network::add_p2_compat(&mut linker).map_err(|e| e.to_string())?;
+        } else {
+            wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| e.to_string())?;
+        }
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
             .map_err(|e| e.to_string())?;
         wasmtime_wasi::p3::add_to_linker(&mut linker).map_err(|e| e.to_string())?;
+        if v5 {
+            crate::v5_network::add_resolver(&mut linker).map_err(|e| e.to_string())?;
+        }
         wasmtime_wasi_http::p3::add_to_linker(&mut linker).map_err(|e| e.to_string())?;
     }
     crate::ab_host::register_ab_host_apis(&mut linker, &comp_entry.component)
@@ -560,6 +575,7 @@ async fn invoke_export(
     accessor: &wasmtime::component::Accessor<ComponentInstanceContext>,
     func: wasmtime::component::Func,
     args: Vec<wasmtime::component::Val>,
+    unwrap_result: bool,
 ) -> Result<Option<serde_json::Value>, String> {
     let params = accessor.with(|mut access| {
         func.ty(&mut access)
@@ -602,6 +618,20 @@ async fn invoke_export(
         }
     }
     match results.first() {
+        Some(wasmtime::component::Val::Result(result)) if unwrap_result => match result {
+            Ok(Some(value)) => crate::component_host::val_to_json(value)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            Ok(None) => Ok(None),
+            Err(Some(value)) => {
+                let error = crate::component_host::val_to_json(value).map_err(|e| e.to_string())?;
+                Err(error
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| error.to_string()))
+            }
+            Err(None) => Err("Plugin callback failed".into()),
+        },
         Some(value)
             if !matches!(
                 result_types.first(),
@@ -627,6 +657,7 @@ async fn drive_component(
         (
             "on-load",
             vec![
+                "astrobox:psys-web-v5/backend",
                 "astrobox:psys-plugin-v4/lifecycle",
                 "astrobox:psys-plugin/lifecycle",
             ],
@@ -634,6 +665,7 @@ async fn drive_component(
         (
             "on-card-render",
             vec![
+                "astrobox:psys-web-v5/backend",
                 "astrobox:psys-plugin-v4/event",
                 "astrobox:psys-plugin/event-v3",
                 "astrobox:psys-plugin/event",
@@ -642,6 +674,7 @@ async fn drive_component(
         (
             "on-ui-render",
             vec![
+                "astrobox:psys-web-v5/backend",
                 "astrobox:psys-plugin-v4/event",
                 "astrobox:psys-plugin/event-v3",
                 "astrobox:psys-plugin/event",
@@ -651,6 +684,7 @@ async fn drive_component(
         (
             "on-ui-event",
             vec![
+                "astrobox:psys-web-v5/backend",
                 "astrobox:psys-plugin-v4/event",
                 "astrobox:psys-plugin/event-v3",
                 "astrobox:psys-plugin/event",
@@ -659,11 +693,13 @@ async fn drive_component(
         (
             "on-event",
             vec![
+                "astrobox:psys-web-v5/backend",
                 "astrobox:psys-plugin-v4/event",
                 "astrobox:psys-plugin/event-v3",
                 "astrobox:psys-plugin/event",
             ],
         ),
+        ("on-web-request", vec!["astrobox:psys-web-v5/backend"]),
         ("handle", vec!["astrobox:psys-plugin-v4/http"]),
         ("on-message", vec!["astrobox:psys-plugin-v4/canopusconnect"]),
     ] {
@@ -706,7 +742,7 @@ async fn drive_component(
                     let rendered_ui = rendered_ui.clone();
                     calls.push(Box::pin(async move {
                         let result = match func {
-                            Some(func) => invoke_export(accessor, func, args).await,
+                            Some(func) => invoke_export(accessor, func, args, matches!(name.as_str(), "on-load" | "on-web-request")).await,
                             None if matches!(name.as_str(), "on-load" | "on-ui-render") => Ok(None),
                             None => Err(format!("Plugin does not export {name}")),
                         }.map(|value| match value {
@@ -881,4 +917,15 @@ pub fn diagnostics() -> serde_json::Value {
 
 pub fn configure_cache(directory: &str) -> Result<(), String> {
     crate::compiled_cache::configure(directory)
+}
+
+pub fn imported_interfaces(handle: i64) -> Result<Vec<String>, String> {
+    let guard = components().lock().unwrap();
+    let entry = guard.get(&handle).ok_or("Invalid component handle")?;
+    Ok(entry
+        .component
+        .component_type()
+        .imports(get_engine())
+        .map(|(name, _)| name.to_owned())
+        .collect())
 }
