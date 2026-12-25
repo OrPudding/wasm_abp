@@ -71,10 +71,9 @@ fn content_cache_shares_active_code_persists_recovers_and_retries() {
         .path();
     let artifact = std::fs::read_dir(fingerprint)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "cwasm"))
+        .unwrap();
     std::fs::write(&artifact, b"partial write").unwrap();
     let repaired = restarted
         .acquire(
