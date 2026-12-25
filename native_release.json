@@ -1,38 +1,38 @@
 {
   "repository": "OrPudding/wasm_abp",
-  "tag": "v0.1.3",
+  "tag": "v0.1.4",
   "libraries": {
     "aarch64-apple-darwin": {
-      "archiveSha256": "35f647444ff42d26e379de8c42040efebf93b27946a7f2f8bc7856626f22c650",
-      "librarySha256": "9ecd2a583dd60b7ea53dcfd6bfa40e0785a166b5200df76a868152af877e3e90"
+      "archiveSha256": "d01d788384a0880d8ba96d92d1d98fb4e3879ce22169dc1892fb13232c8548f9",
+      "librarySha256": "cec43606302b4919192580e5b4709556055e67bea581ec94526b7a0ee67a7e9d"
     },
     "aarch64-linux-android": {
-      "archiveSha256": "9f1da5f6cb32fd6e6edacf405cad41d5d59e924c4df8206c83e8af69cf39cbeb",
-      "librarySha256": "63b3da0e1ae21be921ec19c9ed607f6b144498f2eeea0b5e92912ddfdec77d54"
+      "archiveSha256": "c44a73b3725253ed986bb547da75ea34e8e1ddb4ebb69864e251a6b2e10c1737",
+      "librarySha256": "f0c7f155c9c50c9b31f14718f4b98b20756b90a870c8d07f9f2cd326e6208030"
     },
     "aarch64-unknown-linux-gnu": {
-      "archiveSha256": "5528048c94ac1c825918929e377b6c8d3ea9a62033436136d1aacf176eef4c6a",
-      "librarySha256": "98fce3bc5cf2408c6ff0e852e73c21b012a453a1384fdde2e149528be553fcb4"
+      "archiveSha256": "4e6d34c5123209c4ccabe126a590d2dd24dc9bc0be3e8f8ba7aee7de03552386",
+      "librarySha256": "72c5693b24e62236787662e569fcc066bc05f71f3528057b02260e648745899d"
     },
     "armv7-linux-androideabi": {
-      "archiveSha256": "4c836facdc27dcca08e6998c98ed00418476c3a3e09cacc49181e3d107a3e365",
-      "librarySha256": "e385407632643978d323247a8fa53ffb7fcc33acbb6bf792900341340dd79af1"
+      "archiveSha256": "01cd30fec58d9898ccbf96744a1151b4c4d0f7d7cb2ddebf1782d0d09ecb0905",
+      "librarySha256": "4374c58a4e4223dc5f95322e8dc1d6e60f7374594e38495c21d046737acb83c9"
     },
     "x86_64-apple-darwin": {
-      "archiveSha256": "f73e2822f73424807968c1f9babcb4dfce5485c0928d18796e9d040149d84953",
-      "librarySha256": "c4e90ae3346bf139611f7f92c1d5fb7d537c61ab5829663f0d3e0ac076ee029e"
+      "archiveSha256": "52f3932e9b50ef51b87302ef199ed0008f7f2774e621f74e7e60190e715c762d",
+      "librarySha256": "b1f87ddde43c4f37c3132233bb03d5bad3ae0cfe2cc3dcc898d152ad9330ecb4"
     },
     "x86_64-linux-android": {
-      "archiveSha256": "55a544b13a97c9455ed90af920a2bee9db0aeaaf74feff89410b6668e61167aa",
-      "librarySha256": "2a46fa0a37a01dfb2ba4ce7fe4bb23198ae4979a32950d516b176d63799c9b14"
+      "archiveSha256": "58aec06cc16611eef08e198d93150b497ab48d5df793bdaa7b38747cbc1a58de",
+      "librarySha256": "e0b879a0f6856b16f7feea31f7fd26f2db5e86db253eca531bc1c4aeb9b37bb5"
     },
     "x86_64-pc-windows-msvc": {
-      "archiveSha256": "9fe65a3768b30d6df39c0bfce4439f13544e1b1b17c6499bc9f2d9421eddfbb6",
-      "librarySha256": "faa0b7a972c4890f42ba2747df8a9e7377f22670218c827e29dfd2ca06c88716"
+      "archiveSha256": "5f19523bbf1932a631b00d9ebdd65e15f0e3d8b7906912f7641807970fb631c4",
+      "librarySha256": "b145709183bf30492eb52ebc6f316829124e1a74a9931ff7d723a841df253749"
     },
     "x86_64-unknown-linux-gnu": {
-      "archiveSha256": "34efa57451e563add19024eacf0c1617a4673c6b9cefad0368b44677ca7db95c",
-      "librarySha256": "03c97da682f74c854ef80eaacfaee07c17865afcca212e6e49865c6fbba84de1"
+      "archiveSha256": "eaf5358b7d48ae85902ccdb2964e8a8c209b93c36dad9cdd5c05d082bb35400a",
+      "librarySha256": "664bce320f3b451f9259e22f68bc12da11a2d91dd4d398192038ba053d67f59f"
     }
   }
 }
